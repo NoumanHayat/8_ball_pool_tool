@@ -30,6 +30,7 @@ DEFAULT_FLAGS = {
     "hud": True,
     "animate": True,
     "snap": True,
+    "speed": True,
 }
 FLAG_LABELS = [
     ("lines", "Pocket lines"),
@@ -40,6 +41,7 @@ FLAG_LABELS = [
     ("hud", "Shot info HUD"),
     ("animate", "Animations"),
     ("snap", "Snap balls to pockets"),
+    ("speed", "Speed box"),
 ]
 SHORTCUTS = [
     ("Enter", "Lock / unlock the table"),
@@ -56,6 +58,8 @@ SHORTCUTS = [
     ("Ctrl+S / Ctrl+L", "Save / load settings"),
     ("F1  or  ?", "Show / hide this help"),
     ("Esc", "Cancel carry, then quit"),
+    ("P", "Show / hide speed box"),
+    ("Up / Down", "Raise / lower speed (or drag the box)"),
 ]
 
 PANEL_QSS = """
@@ -142,6 +146,7 @@ class Overlay(QtWidgets.QWidget):
         self.locked = False
         self.show_help = False
         self.line_thickness = 3
+        self.speed = 50
         self.window_opacity = 0.95
         self.color_universal = QtGui.QColor(255, 255, 255)
         self.setWindowOpacity(self.window_opacity)
@@ -382,6 +387,35 @@ class Overlay(QtWidgets.QWidget):
         self.p1, self.p2 = self.p2, self.p1
         self.last_target = "p1" if self.last_target == "p2" else "p2"
         self.toast("Swapped cue and object ball")
+    def _speed_rect(self) -> QtCore.QRectF:
+        return QtCore.QRectF(self.width() - 250, self.height() - 48, 220, 30)
+
+    def _set_speed_from_x(self, x: float):
+        box = self._speed_rect()
+        frac = (x - (box.left() + 10)) / (box.width() - 20)
+        self.speed = int(round(max(0.0, min(1.0, frac)) * 100))
+        self.update()
+
+    def _paint_speed(self, painter):
+        box = self._speed_rect()
+        painter.setPen(QtGui.QPen(self._rgba(160), 1))
+        painter.setBrush(QtGui.QColor(15, 17, 23, 215))
+        painter.drawRoundedRect(box, 10, 10)
+
+        x = box.left() + 10 + (box.width() - 20) * self.speed / 100
+        painter.setPen(QtGui.QPen(self._rgba(255), max(2, self.line_thickness), cap=QtCore.Qt.RoundCap))
+        painter.drawLine(QtCore.QPointF(x, box.top() + 6), QtCore.QPointF(x, box.bottom() - 6))
+
+        font = QtGui.QFont(self.font())
+        font.setPointSizeF(9.0)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QtGui.QColor(240, 242, 248))
+        painter.drawText(
+            QtCore.QRectF(box.left(), box.top() - 20, box.width(), 18),
+            QtCore.Qt.AlignCenter,
+            f"Speed {self.speed}%",
+        )
 
     def course_shot(self):
         """Aim the object ball at the right rail so it bounces into the top-left pocket."""
@@ -573,6 +607,8 @@ class Overlay(QtWidgets.QWidget):
         self.paint_scene(painter)
 
     def paint_scene(self, painter: QtGui.QPainter):
+        if self.flags["speed"]:
+            self._paint_speed(painter)
         thick = self.line_thickness
         pen_main = QtGui.QPen(self.color_universal, thick, cap=QtCore.Qt.RoundCap)
 
@@ -825,6 +861,7 @@ class Overlay(QtWidgets.QWidget):
             self.load_config()
             return
         simple = {
+            QtCore.Qt.Key_P: lambda: self.set_flag("speed", not self.flags["speed"], notify=True),
             QtCore.Qt.Key_O: self._toggle_panel,
             QtCore.Qt.Key_X: self.swap_balls,
             QtCore.Qt.Key_R: self.reset_all,
@@ -861,6 +898,11 @@ class Overlay(QtWidgets.QWidget):
             return
         if k == QtCore.Qt.Key_7:
             self.course_shot()
+            return
+        if k in (QtCore.Qt.Key_Up, QtCore.Qt.Key_Down):
+            delta = 5 if k == QtCore.Qt.Key_Up else -5
+            self.speed = max(0, min(100, self.speed + delta))
+            self.update()
             return
         super().keyPressEvent(e)
 
