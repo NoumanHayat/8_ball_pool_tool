@@ -141,7 +141,9 @@ class Overlay(QtWidgets.QWidget):
         self.handle_radius = 12.0
         self.grip_size = 10
         self.snap_thresh = 24.0
-
+        self.speed = 11              # current cue power
+        self.speed_ref = 11          # power at which the aim line is exactly right
+        self.angle_per_power = 0.05  
         self.flags = dict(DEFAULT_FLAGS)
         self.locked = False
         self.show_help = False
@@ -381,20 +383,65 @@ class Overlay(QtWidgets.QWidget):
         self.panel.activateWindow()
         self.panel.setFocus()
 
-    # ---------------- Actions -----------------
+        # ---------------- Actions -----------------
         # ---------------- Actions -----------------
     def swap_balls(self):
         self.p1, self.p2 = self.p2, self.p1
         self.last_target = "p1" if self.last_target == "p2" else "p2"
         self.toast("Swapped cue and object ball")
+
+    def course_shot(self):
+        """Aim the object ball at the right rail so it bounces into the top-left pocket."""
+        r = self.table_rect
+        left, top, right = r.left(), r.top(), r.right()
+        s = self.p1
+        mirrored_x = 2 * right - left
+        denom = mirrored_x - s.x()
+        if abs(denom) < 1e-6:
+            return
+        t = (right - s.x()) / denom
+        bounce = QtCore.QPointF(right, s.y() + t * (top - s.y()))
+        length = dist(s, bounce)
+        if length < 1:
+            return
+        ux, uy = (bounce.x() - s.x()) / length, (bounce.y() - s.y()) / length
+        gap = max(dist(self.p1, self.p2), 4 * self.ball_radius)
+        gap = min(gap, length * 0.8)
+        self.p2 = QtCore.QPointF(s.x() + ux * gap, s.y() + uy * gap)
+        self.speed = self.speed_ref
+        self.last_target = "p2"
+        self._snap_active = False
+        self._snap_endpoint = None
+        self.toast("Bank: right rail → top-left pocket")
+        self.update()
+
+    def nudge_aim(self, degrees: float, notify: bool = True):
+        a = math.radians(degrees)
+        dx, dy = self.p2.x() - self.p1.x(), self.p2.y() - self.p1.y()
+        cs, sn = math.cos(a), math.sin(a)
+        new = QtCore.QPointF(self.p1.x() + dx * cs - dy * sn, self.p1.y() + dx * sn + dy * cs)
+        self.p2 = self._clamp_point_to_table(new)
+        self.last_target = "p2"
+        if notify:
+            self.toast(f"Aim nudged {degrees:+.1f}°")
+        self.update()
+
+    def set_speed(self, value: int):
+        self.speed = max(0, min(100, int(value)))
+        self.update()
+    def _aim_end(self) -> QtCore.QPointF:
+        """Object-ball point rotated around the cue ball by the power offset (display only)."""
+        a = math.radians((self.speed - self.speed_ref) * self.angle_per_power)
+        dx, dy = self.p2.x() - self.p1.x(), self.p2.y() - self.p1.y()
+        cs, sn = math.cos(a), math.sin(a)
+        return QtCore.QPointF(self.p1.x() + dx * cs - dy * sn, self.p1.y() + dx * sn + dy * cs)
     def _speed_rect(self) -> QtCore.QRectF:
         return QtCore.QRectF(self.width() - 250, self.height() - 48, 220, 30)
 
     def _set_speed_from_x(self, x: float):
         box = self._speed_rect()
         frac = (x - (box.left() + 10)) / (box.width() - 20)
-        self.speed = int(round(max(0.0, min(1.0, frac)) * 100))
-        self.update()
+        self.set_speed(round(max(0.0, min(1.0, frac)) * 100))
 
     def _paint_speed(self, painter):
         box = self._speed_rect()
@@ -414,38 +461,12 @@ class Overlay(QtWidgets.QWidget):
         painter.drawText(
             QtCore.QRectF(box.left(), box.top() - 20, box.width(), 18),
             QtCore.Qt.AlignCenter,
-            f"Speed {self.speed}%",
+            f"Power {self.speed}  ({(self.speed - self.speed_ref) * self.angle_per_power:+.1f}°)",
         )
-
-    def course_shot(self):
-        """Aim the object ball at the right rail so it bounces into the top-left pocket."""
-        r = self.table_rect
-        left, top, right = r.left(), r.top(), r.right()
-        s = self.p1
-        mirrored_x = 2 * right - left  # top-left pocket mirrored across the right rail
-        denom = mirrored_x - s.x()
-        if abs(denom) < 1e-6:
-            return
-        t = (right - s.x()) / denom
-        bounce = QtCore.QPointF(right, s.y() + t * (top - s.y()))
-
-        length = dist(s, bounce)
-        if length < 1:
-            return
-        ux, uy = (bounce.x() - s.x()) / length, (bounce.y() - s.y()) / length
-
-        gap = max(dist(self.p1, self.p2), 4 * self.ball_radius)
-        gap = min(gap, length * 0.8)
-        self.p2 = QtCore.QPointF(s.x() + ux * gap, s.y() + uy * gap)
-
-        self.last_target = "p2"
-        self._snap_active = False
-        self._snap_endpoint = None
-        self.toast("Bank: right rail → top-left pocket")
-        self.update()
 
     def reset_all(self):
         self.reset_layout()
+        self.speed = self.speed_ref
         self.toast("Reset table and balls")
 
     def toggle_help(self):
@@ -465,7 +486,6 @@ class Overlay(QtWidgets.QWidget):
     def toggle_lock(self):
         self.locked = not self.locked
         self.toast("Locked 🔒" if self.locked else "Unlocked 🔓")
- 
     def reset_all(self):
         self.reset_layout()
         self.toast("Reset table and balls")
@@ -634,15 +654,18 @@ class Overlay(QtWidgets.QWidget):
             for c in self.pocket_centers():
                 painter.drawLine(self.marker, c)
 
+        end = self._aim_end()
+
         # Single aim line
         if self.flags["single"]:
-            self._draw_shadow_line(painter, self.p1, self.p2)
+            self._draw_shadow_line(painter, self.p1, end)
             painter.setPen(pen_main)
-            painter.drawLine(self.p1, self.p2)
+            painter.drawLine(self.p1, end)
 
         # Bank / double bank
         segments = []
-        dx, dy = self.p2.x() - self.p1.x(), self.p2.y() - self.p1.y()
+        # dx, dy = self.p2.x() - self.p1.x(), self.p2.y() - self.p1.y()
+        dx, dy = end.x() - self.p1.x(), end.y() - self.p1.y()
         snapped = False
         if (self.flags["bank"] or self.flags["double_bank"]) and (dx or dy):
             length = math.hypot(dx, dy)
@@ -900,9 +923,12 @@ class Overlay(QtWidgets.QWidget):
             self.course_shot()
             return
         if k in (QtCore.Qt.Key_Up, QtCore.Qt.Key_Down):
-            delta = 5 if k == QtCore.Qt.Key_Up else -5
-            self.speed = max(0, min(100, self.speed + delta))
-            self.update()
+            step = 5 if e.modifiers() & QtCore.Qt.ShiftModifier else 1
+            self.set_speed(self.speed + (step if k == QtCore.Qt.Key_Up else -step))
+            return
+        if k in (QtCore.Qt.Key_BracketLeft, QtCore.Qt.Key_BracketRight):
+            step = 2.0 if e.modifiers() & QtCore.Qt.ShiftModifier else 0.5
+            self.nudge_aim(-step if k == QtCore.Qt.Key_BracketLeft else step)
             return
         super().keyPressEvent(e)
 
