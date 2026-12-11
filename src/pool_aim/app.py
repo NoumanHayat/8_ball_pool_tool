@@ -17,6 +17,8 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from . import __version__, config, geometry
 from .themes import THEMES, next_theme
 
+
+
 log = logging.getLogger("pool_aim")
 
 DEFAULT_FLAGS = {
@@ -375,11 +377,61 @@ class Overlay(QtWidgets.QWidget):
         self.panel.setFocus()
 
     # ---------------- Actions -----------------
+        # ---------------- Actions -----------------
     def swap_balls(self):
         self.p1, self.p2 = self.p2, self.p1
         self.last_target = "p1" if self.last_target == "p2" else "p2"
         self.toast("Swapped cue and object ball")
 
+    def course_shot(self):
+        """Aim the object ball at the right rail so it bounces into the top-left pocket."""
+        r = self.table_rect
+        left, top, right = r.left(), r.top(), r.right()
+        s = self.p1
+        mirrored_x = 2 * right - left  # top-left pocket mirrored across the right rail
+        denom = mirrored_x - s.x()
+        if abs(denom) < 1e-6:
+            return
+        t = (right - s.x()) / denom
+        bounce = QtCore.QPointF(right, s.y() + t * (top - s.y()))
+
+        length = dist(s, bounce)
+        if length < 1:
+            return
+        ux, uy = (bounce.x() - s.x()) / length, (bounce.y() - s.y()) / length
+
+        gap = max(dist(self.p1, self.p2), 4 * self.ball_radius)
+        gap = min(gap, length * 0.8)
+        self.p2 = QtCore.QPointF(s.x() + ux * gap, s.y() + uy * gap)
+
+        self.last_target = "p2"
+        self._snap_active = False
+        self._snap_endpoint = None
+        self.toast("Bank: right rail → top-left pocket")
+        self.update()
+
+    def reset_all(self):
+        self.reset_layout()
+        self.toast("Reset table and balls")
+
+    def toggle_help(self):
+        self.show_help = not self.show_help
+        self.update()
+
+    def toggle_fullscreen(self):
+        screen = self.screen() or QtWidgets.QApplication.primaryScreen()
+        if not self._fullscreen:
+            self._saved_geometry = self.geometry()
+            self.setGeometry(screen.geometry())
+        elif self._saved_geometry is not None:
+            self.setGeometry(self._saved_geometry)
+        self._fullscreen = not self._fullscreen
+        self.toast("Covering screen" if self._fullscreen else "Windowed")
+
+    def toggle_lock(self):
+        self.locked = not self.locked
+        self.toast("Locked 🔒" if self.locked else "Unlocked 🔓")
+ 
     def reset_all(self):
         self.reset_layout()
         self.toast("Reset table and balls")
@@ -806,6 +858,9 @@ class Overlay(QtWidgets.QWidget):
             else:
                 self.p2 = QtCore.QPointF(target)
             self.update()
+            return
+        if k == QtCore.Qt.Key_7:
+            self.course_shot()
             return
         super().keyPressEvent(e)
 

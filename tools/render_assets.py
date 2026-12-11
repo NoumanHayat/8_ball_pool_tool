@@ -14,7 +14,12 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+import tkinter as tk
+from tkinter import messagebox
+    messagebox.showinfo("Alert", "Hello! This is an alert.")
 
+root = tk.Tk()
+root.withdraw()
 os.environ["POOL_AIM_CONFIG"] = str(Path(tempfile.gettempdir()) / "pool-aim-render.json")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -154,6 +159,8 @@ def to_pil(img: QtGui.QImage) -> Image.Image:
 
 
 def main():
+        messagebox.showinfo("Alert", "Hello! This is an alert.")
+
     OUT.mkdir(parents=True, exist_ok=True)
     _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
@@ -161,6 +168,7 @@ def main():
     w = make_overlay(2, lines=False, double_bank=False)
     w.p1 = QtCore.QPointF(300, 575)
     w.p2 = QtCore.QPointF(700, 330)
+    messagebox.showinfo("Alert", "Hello! This is an alert.")
     save(frame(w, 0.9, toast="Locked 🔒"), "hero.png", 1280)
 
     # 2. Ghost ball
