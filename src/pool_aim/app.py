@@ -38,8 +38,19 @@ SIZING = {
     # Bank shots: the ball bounces this far AWAY from the table edge (the drawn border),
     # as a fraction of table width. 0.0075 = 0.75 % of the table width.
     "bounce_gap_table": 0.02,
+    # Bank "stick to pocket": the line only locks onto a pocket when the shot really goes in,
+    # i.e. the line passes within (pocket_radius * bank_snap_tol) of the pocket centre.
+    # Smaller = stricter (0.5 very strict, 1.0 = anywhere inside the pocket circle).
+    "bank_snap_tol": 0.8,
     # 3-line mode: side lines are this many ball-radii from the centre line (1.0 = ball edges).
     "side_line_balls": 1.0,
+    # Red "ball path" (key T): ONE line along the main bank line, as wide as the ball,
+    # so you can see exactly where the ball will travel.
+    "three_line_color": (255, 40, 40),
+    "three_line_alpha": 120,  # 0-255, lower = more see-through
+    "three_line_ball_scale": 1.0,  # 1.0 = exactly the ball's width, 0.8 = a bit narrower
+    # Size of the two aim circles (C and 8) in pixels. Smaller number = smaller circle.
+    "circle_radius": 9.0,
     # Drawing / interaction
     "corner_radius": 22.0,
     "border_width": 3,
@@ -62,6 +73,7 @@ DEFAULT_FLAGS = {
     "hud": True,
     "animate": True,
     "snap": True,
+    "bank_snap": True,
     "auto_size": False,
     "ball_detect": False,
 }
@@ -70,11 +82,12 @@ FLAG_LABELS = [
     ("single", "Single aim line"),
     ("bank", "Bank shot"),
     ("double_bank", "Double bank shot"),
-    ("three_line", "3 lines (bank / double bank)"),
+    ("three_line", "Red ball-width path (bank / double bank)"),
     ("ghost", "Ghost ball + cut angle"),
     ("hud", "Shot info HUD"),
     ("animate", "Animations"),
     ("snap", "Snap balls to pockets"),
+    ("bank_snap", "Bank line sticks to pocket"),
     ("auto_size", "Auto size (all sides together)"),
     ("ball_detect", "Auto-centre on ball (reads screen)"),
 ]
@@ -86,7 +99,8 @@ SHORTCUTS = [
     ("7", "Bank: right rail → top-left pocket"),
     ("X", "Swap cue and object ball"),
     ("G", "Toggle ghost ball + cut angle"),
-    ("T", "Toggle 3 lines for bank shots"),
+    ("T", "Toggle red ball-width path on the bank line"),
+    ("S", "Bank line sticks to pocket on / off"),
     ("M", "Auto size / manual size"),
     ("B", "Auto-centre circle on clicked ball"),
     ("+  /  -", "Auto size: grow / shrink all sides"),
@@ -187,6 +201,7 @@ class Overlay(QtWidgets.QWidget):
             QtCore.Qt.white, SIZING["border_width"], cap=QtCore.Qt.RoundCap, join=QtCore.Qt.RoundJoin
         )
         self.pocket_radius = SIZING["pocket_radius"]
+        self.circle_radius = SIZING["circle_radius"]
         self.handle_radius = SIZING["handle_radius"]
         self.grip_size = SIZING["grip_size"]
         self.snap_thresh = SIZING["snap_thresh"]
@@ -277,6 +292,9 @@ class Overlay(QtWidgets.QWidget):
         self.flags[name] = value
         if name == "animate":
             self._sync_timer()
+        if name == "bank_snap" and not value:
+            self._snap_active = False
+            self._snap_endpoint = None
         if name in self._switches:
             sw = self._switches[name]
             if sw.isChecked() != value:
@@ -528,6 +546,15 @@ class Overlay(QtWidgets.QWidget):
             paths.append([(_pt(p), _pt(q)) for p, q in segs])
         return paths
 
+    @staticmethod
+    def _miss_distance(a: QtCore.QPointF, b: QtCore.QPointF, pocket: QtCore.QPointF) -> float:
+        """How far the line a->b (extended) passes from the pocket centre, sideways."""
+        dx, dy = b.x() - a.x(), b.y() - a.y()
+        length = math.hypot(dx, dy)
+        if length < 1e-6:
+            return dist(b, pocket)
+        return abs(dx * (pocket.y() - a.y()) - dy * (pocket.x() - a.x())) / length
+
     # ---------------- More actions -----------------
     def reset_all(self):
         self.reset_layout()
@@ -761,21 +788,27 @@ class Overlay(QtWidgets.QWidget):
             bank_pen = QtGui.QPen(self.color_universal, max(2, thick + 1), cap=QtCore.Qt.RoundCap)
 
             segments = self._bank_path(vx, vy, max_banks)
-            # the ball centre stops one ball radius short of the pocket centre line, so allow for it
-            lock_r = self.pocket_radius * 1.4 + self._bounce_gap()
-            unlock_r = lock_r * 2.2
 
-            if segments:
+            if segments and self.flags["bank_snap"]:
+                # Stick to a pocket ONLY when the line really goes in: the sideways miss distance
+                # from the pocket centre must be small. (The old check only looked at how close
+                # the line END was, which made off-target shots lock onto the pocket.)
                 s_last, e_last = segments[-1]
-                nearest, d_last = self._nearest_pocket_if_close(e_last)
+                # the line end stops at the ball-centre rail, so it can sit a bit away from the pocket
+                reach = self.pocket_radius * 1.4 + self._bounce_gap() * 1.5
+                tol = self.pocket_radius * SIZING["bank_snap_tol"]
+                nearest, d_end = self._nearest_pocket_if_close(e_last)
+                miss = self._miss_distance(s_last, e_last, nearest)
+
                 if self._snap_active and self._snap_endpoint is not None:
-                    if dist(e_last, self._snap_endpoint) <= unlock_r:
+                    d_hold = dist(e_last, self._snap_endpoint)
+                    miss_hold = self._miss_distance(s_last, e_last, self._snap_endpoint)
+                    if d_hold <= reach * 1.5 and miss_hold <= tol * 1.4:  # small hysteresis, no flicker
                         segments[-1] = (s_last, QtCore.QPointF(self._snap_endpoint))
-                        nearest, d_last = self._snap_endpoint, 0.0
                     else:
                         self._snap_active = False
                         self._snap_endpoint = None
-                if not self._snap_active and d_last <= lock_r:
+                if not self._snap_active and d_end <= reach and miss <= tol:
                     self._snap_active = True
                     self._snap_endpoint = QtCore.QPointF(nearest)
                     segments[-1] = (s_last, QtCore.QPointF(self._snap_endpoint))
@@ -786,14 +819,20 @@ class Overlay(QtWidgets.QWidget):
                         painter, self._snap_endpoint, pr, color=self._rgba(int(120 + 130 * self._pulse())), width=2
                     )
                     self._ring(painter, self._snap_endpoint, self.pocket_radius + 2, color=self._rgba(255), width=1)
+            else:
+                self._snap_active = False
+                self._snap_endpoint = None
 
-            # 3-line mode: centre line + one line on each side of the ball (bank shots only)
+            # Red ball path (key T): ONE wide line on the main bank line, exactly as wide as the
+            # ball, so you can see where the ball travels. Drawn first, the normal line sits on top.
             if self.flags["three_line"] and segments:
-                side_pen = QtGui.QPen(self._rgba(210), max(1.5, thick * 0.7), cap=QtCore.Qt.RoundCap)
-                for side in self._side_bank_paths(vx, vy, max_banks):
-                    painter.setPen(side_pen)
-                    for s, e2 in side:
-                        painter.drawLine(s, e2)
+                red = QtGui.QColor(*SIZING["three_line_color"])
+                red.setAlpha(SIZING["three_line_alpha"])
+                band_w = 2 * self.ball_radius * SIZING["three_line_ball_scale"]
+                band_pen = QtGui.QPen(red, band_w, cap=QtCore.Qt.RoundCap, join=QtCore.Qt.RoundJoin)
+                painter.setPen(band_pen)
+                for s, e2 in segments:
+                    painter.drawLine(s, e2)
 
             for i, (s, e2) in enumerate(segments):
                 self._draw_shadow_line(painter, s, e2, narrow=True)
@@ -805,6 +844,9 @@ class Overlay(QtWidgets.QWidget):
                     painter.setBrush(self._rgba(200))
                     painter.setPen(QtCore.Qt.NoPen)
                     painter.drawEllipse(e2, 2.5, 2.5)
+        else:
+            self._snap_active = False
+            self._snap_endpoint = None
 
         # Ghost ball + cut angle
         info = None
@@ -814,11 +856,11 @@ class Overlay(QtWidgets.QWidget):
         # Handles
         painter.setBrush(QtCore.Qt.NoBrush)
         painter.setPen(QtGui.QPen(QtCore.Qt.white, 2))
-        painter.drawEllipse(self.p1, self.pocket_radius, self.pocket_radius)
-        painter.drawEllipse(self.p2, self.pocket_radius, self.pocket_radius)
+        painter.drawEllipse(self.p1, self.circle_radius, self.circle_radius)
+        painter.drawEllipse(self.p2, self.circle_radius, self.circle_radius)
         if self.carrying is not None:
             c = self.p1 if self.carrying == "p1" else self.p2
-            self._ring(painter, c, self.pocket_radius + 4 + 4 * self._pulse(), color=self._rgba(210), width=2)
+            self._ring(painter, c, self.circle_radius + 4 + 4 * self._pulse(), color=self._rgba(210), width=2)
         # tiny labels so first-time users know which is which
         painter.setPen(QtGui.QColor(255, 255, 255, 230))
         small = QtGui.QFont(self.font())
@@ -990,6 +1032,7 @@ class Overlay(QtWidgets.QWidget):
             QtCore.Qt.Key_H: lambda: self.set_flag("hud", not self.flags["hud"], notify=True),
             QtCore.Qt.Key_A: lambda: self.set_flag("animate", not self.flags["animate"], notify=True),
             QtCore.Qt.Key_T: lambda: self.set_flag("three_line", not self.flags["three_line"], notify=True),
+            QtCore.Qt.Key_S: lambda: self.set_flag("bank_snap", not self.flags["bank_snap"], notify=True),
             QtCore.Qt.Key_M: lambda: self.set_flag("auto_size", not self.flags["auto_size"], notify=True),
             QtCore.Qt.Key_B: lambda: self.set_flag("ball_detect", not self.flags["ball_detect"], notify=True),
         }
