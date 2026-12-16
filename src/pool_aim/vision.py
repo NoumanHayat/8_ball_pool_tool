@@ -164,6 +164,62 @@ def find_balls(rgb, r_px, exclude=(), bounds=None, threshold=38.0):
     return kept
 
 
+def detect_aim_direction(rgb, start, r_px, max_start_distance=None):
+    """Detect the game's bright, low-saturation aiming line near the cue-ball centre.
+
+    Returns a unit direction (ux, uy), oriented away from `start`, or None.
+    The overlay's own line must be hidden during capture so this detects the game guide.
+    """
+    h, w = rgb.shape[:2]
+    if h < 2 or w < 2:
+        return None
+
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    mask = ((gray >= 175) & (hsv[:, :, 1] <= 105)).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _ellipse(3))
+
+    min_len = max(int(r_px * 3.0), int(min(h, w) * 0.06))
+    max_gap = max(5, int(r_px * 1.5))
+    lines = cv2.HoughLinesP(
+        mask, 1, np.pi / 180.0,
+        threshold=max(18, int(r_px * 1.5)),
+        minLineLength=min_len,
+        maxLineGap=max_gap,
+    )
+    if lines is None:
+        return None
+
+    sx, sy = float(start[0]), float(start[1])
+    max_near = max_start_distance if max_start_distance is not None else r_px * 3.5
+    candidates = []
+    for item in lines[:, 0, :]:
+        x1, y1, x2, y2 = map(float, item)
+        dx, dy = x2 - x1, y2 - y1
+        length = math.hypot(dx, dy)
+        if length < min_len:
+            continue
+        ux, uy = dx / length, dy / length
+        side = abs((sx - x1) * uy - (sy - y1) * ux)
+        if side > r_px * 1.7:
+            continue
+        t1 = (x1 - sx) * ux + (y1 - sy) * uy
+        t2 = (x2 - sx) * ux + (y2 - sy) * uy
+        if (t1 + t2) < 0:
+            ux, uy = -ux, -uy
+            t1, t2 = -t1, -t2
+        nearest_along = min(abs(t1), abs(t2))
+        if nearest_along > max_near or max(t1, t2) <= 0:
+            continue
+        score = length - side * 2.0 - nearest_along * 1.5
+        candidates.append((score, ux, uy))
+
+    if not candidates:
+        return None
+    _, ux, uy = max(candidates, key=lambda v: v[0])
+    return (float(ux), float(uy))
+
+
 def first_ball_on_line(balls, start, direction, r_px, corridor=None):
     """Pick the first ball hit when travelling from `start` along unit vector `direction`.
 

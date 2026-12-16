@@ -103,7 +103,7 @@ SHORTCUTS = [
     ("I / J / K / L, then 1-6", "Bank off top / left / bottom / right rail"),
     ("7", "Bank: right rail → top-left pocket"),
     ("X", "Swap cue and object ball"),
-    ("P", "Auto-target: put the 8 circle on the ball the cue is aiming at"),
+    ("O / P", "Auto-target: centre C on cue ball and 8 on first ball touched by the game white aim line"),
     ("G", "Toggle ghost ball + cut angle"),
     ("T", "Toggle red ball-width path on the bank line"),
     ("S", "Bank line sticks to pocket on / off"),
@@ -113,7 +113,7 @@ SHORTCUTS = [
     ("C", "Cycle colour theme"),
     ("A", "Toggle animations"),
     ("H", "Toggle shot info HUD"),
-    ("O", "Open / close settings"),
+    ("F2", "Open / close settings"),
     ("R", "Reset table and balls"),
     ("F11", "Cover the whole screen"),
     ("Ctrl+S / Ctrl+L", "Save / load settings"),
@@ -1026,7 +1026,8 @@ class Overlay(QtWidgets.QWidget):
             self.load_config()
             return
         simple = {
-            QtCore.Qt.Key_O: self._toggle_panel,
+            QtCore.Qt.Key_O: self.auto_target_ball,
+            QtCore.Qt.Key_F2: self._toggle_panel,
             QtCore.Qt.Key_X: self.swap_balls,
             QtCore.Qt.Key_P: self.auto_target_ball,
             QtCore.Qt.Key_R: self.reset_all,
@@ -1133,7 +1134,7 @@ class Overlay(QtWidgets.QWidget):
         fx, fy, _ = found
         return QtCore.QPointF(pos.x() + (fx / dpr - half), pos.y() + (fy / dpr - half))
 
-    # ---------------- Auto-target (key P) -----------------
+    # ---------------- Auto-target (keys O / P) -----------------
     def _grab_table_crop(self):
         """Screenshot the table area with the overlay hidden.
 
@@ -1158,7 +1159,7 @@ class Overlay(QtWidgets.QWidget):
         return vision.qimage_to_rgb(pix.toImage()), dpr, (r.left(), r.top())
 
     def auto_target_ball(self):
-        """Key P: centre C on the cue ball, then put the 8 circle on the first ball it is aimed at."""
+        """Keys O / P: centre C on the cue ball and 8 on the first ball along the aim line."""
         import os
 
         if not vision.available():
@@ -1196,17 +1197,18 @@ class Overlay(QtWidgets.QWidget):
         if cue is not None:
             self.p1 = self._clamp_point_to_table(QtCore.QPointF(cue[0] / dpr + ox, cue[1] / dpr + oy))
 
+        # Use the game's actual white aiming guide, not the overlay's p1 -> p2
+        # direction. This avoids choosing a ball merely because it is near the old circle.
         start = to_crop(self.p1)
-        end = to_crop(self.p2)
-        dx, dy = end[0] - start[0], end[1] - start[1]
-        length = math.hypot(dx, dy)
-        if length < 1:
-            self.toast("Aim the cue ball first")
+        direction = vision.detect_aim_direction(rgb, start, r_px)
+        if direction is None:
+            self.toast("Could not detect the white game aiming line")
             return
-        ux, uy = dx / length, dy / length
 
+        ux, uy = direction
         found = vision.first_ball_on_line(
-            balls, start, (ux, uy), r_px, corridor=r_px * SIZING["auto_target_corridor_balls"]
+            balls, start, (ux, uy), r_px,
+            corridor=r_px * min(1.5, SIZING["auto_target_corridor_balls"])
         )
 
         if os.environ.get("POOL_AIM_DEBUG"):
