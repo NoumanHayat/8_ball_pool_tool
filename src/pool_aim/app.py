@@ -1,8 +1,9 @@
 """Qt overlay UI for Pool Aim.
 
 A transparent always-on-top overlay: it draws guides on screen and never injects into
-or modifies any other process. Only if you switch on "Auto-centre on ball" does it take a
-small screenshot crop at the moment you click, to find the ball's centre (see vision.py).
+or modifies any other process. Only if you switch on "Auto-centre on ball" (or press P for
+auto-target) does it take a small screenshot at that moment to find a ball's centre
+(see vision.py).
 """
 
 from __future__ import annotations
@@ -50,7 +51,11 @@ SIZING = {
     "three_line_alpha": 120,  # 0-255, lower = more see-through
     "three_line_ball_scale": 1.0,  # 1.0 = exactly the ball's width, 0.8 = a bit narrower
     # Size of the two aim circles (C and 8) in pixels. Smaller number = smaller circle.
-    "circle_radius": 9.0,
+    "circle_radius": 13.0,
+    # Auto-target (key P): how far off the aim line (in ball radii) a ball may be and still
+    # count as "being targeted", and how different it must look from the felt (0-441).
+    "auto_target_corridor_balls": 2.1,
+    "auto_target_min_contrast": 38.0,
     # Drawing / interaction
     "corner_radius": 22.0,
     "border_width": 3,
@@ -98,6 +103,7 @@ SHORTCUTS = [
     ("I / J / K / L, then 1-6", "Bank off top / left / bottom / right rail"),
     ("7", "Bank: right rail → top-left pocket"),
     ("X", "Swap cue and object ball"),
+    ("P", "Auto-target: put the 8 circle on the ball the cue is aiming at"),
     ("G", "Toggle ghost ball + cut angle"),
     ("T", "Toggle red ball-width path on the bank line"),
     ("S", "Bank line sticks to pocket on / off"),
@@ -369,6 +375,7 @@ class Overlay(QtWidgets.QWidget):
         for i, (text, slot) in enumerate(
             [
                 ("Swap balls (X)", self.swap_balls),
+                ("Auto-target (P)", self.auto_target_ball),
                 ("Reset (R)", self.reset_all),
                 ("Save", self.save_config),
                 ("Load", self.load_config),
@@ -381,7 +388,7 @@ class Overlay(QtWidgets.QWidget):
             grid.addWidget(b, i // 2, i % 2)
         v.addLayout(grid)
 
-        note = QtWidgets.QLabel("Screen is read only on a click with Auto-centre ON · no network")
+        note = QtWidgets.QLabel("Screen is read only on Auto-centre click or P · no network")
         note.setObjectName("muted")
         v.addWidget(note)
         self.panel.setFixedWidth(300)
@@ -1021,6 +1028,7 @@ class Overlay(QtWidgets.QWidget):
         simple = {
             QtCore.Qt.Key_O: self._toggle_panel,
             QtCore.Qt.Key_X: self.swap_balls,
+            QtCore.Qt.Key_P: self.auto_target_ball,
             QtCore.Qt.Key_R: self.reset_all,
             QtCore.Qt.Key_C: self.cycle_theme,
             QtCore.Qt.Key_F1: self.toggle_help,
@@ -1125,6 +1133,100 @@ class Overlay(QtWidgets.QWidget):
         fx, fy, _ = found
         return QtCore.QPointF(pos.x() + (fx / dpr - half), pos.y() + (fy / dpr - half))
 
+    # ---------------- Auto-target (key P) -----------------
+    def _grab_table_crop(self):
+        """Screenshot the table area with the overlay hidden.
+
+        Returns (rgb, dpr, (origin_x, origin_y)) where origin is the table's top-left in
+        overlay coordinates, or None if the grab failed.
+        """
+        r = self.table_rect
+        gp = self.mapToGlobal(QtCore.QPoint(int(r.left()), int(r.top())))
+        screen = QtGui.QGuiApplication.screenAt(gp) or self.screen()
+        old = self.windowOpacity()
+        self.setWindowOpacity(0.0)  # hide our own lines so only the game is captured
+        QtWidgets.QApplication.processEvents()
+        QtCore.QThread.msleep(120)
+        QtWidgets.QApplication.processEvents()
+        try:
+            pix = screen.grabWindow(0, gp.x(), gp.y(), int(r.width()), int(r.height()))
+        finally:
+            self.setWindowOpacity(old)
+        if pix.isNull():
+            return None
+        dpr = pix.devicePixelRatio() or 1.0
+        return vision.qimage_to_rgb(pix.toImage()), dpr, (r.left(), r.top())
+
+    def auto_target_ball(self):
+        """Key P: centre C on the cue ball, then put the 8 circle on the first ball it is aimed at."""
+        import os
+
+        if not vision.available():
+            self.toast("Install opencv-python-headless + numpy for ball detection")
+            return
+        if dist(self.p1, self.p2) < 1:
+            self.toast("Aim the cue ball first")
+            return
+
+        grabbed = self._grab_table_crop()
+        if grabbed is None:
+            self.toast("Could not read the screen")
+            return
+        rgb, dpr, (ox, oy) = grabbed
+
+        r_px = self.ball_radius * dpr
+        to_crop = lambda p: ((p.x() - ox) * dpr, (p.y() - oy) * dpr)  # noqa: E731
+
+        cl, ct, cr, cb = self._cushion_rect()
+        pad = r_px * 0.8  # ignore rail highlights hugging the edge
+        bounds = (
+            (cl - ox) * dpr + pad,
+            (ct - oy) * dpr + pad,
+            (cr - ox) * dpr - pad,
+            (cb - oy) * dpr - pad,
+        )
+        pockets = [(*to_crop(c), self.pocket_radius * dpr * 1.3) for c in self.pocket_centers()]
+
+        balls = vision.find_balls(
+            rgb, r_px, exclude=pockets, bounds=bounds, threshold=SIZING["auto_target_min_contrast"]
+        )
+
+        # snap the C circle onto the cue ball if it is on / next to one
+        cue = vision.nearest_ball(balls, to_crop(self.p1), r_px * 2.5)
+        if cue is not None:
+            self.p1 = self._clamp_point_to_table(QtCore.QPointF(cue[0] / dpr + ox, cue[1] / dpr + oy))
+
+        start = to_crop(self.p1)
+        end = to_crop(self.p2)
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        length = math.hypot(dx, dy)
+        if length < 1:
+            self.toast("Aim the cue ball first")
+            return
+        ux, uy = dx / length, dy / length
+
+        found = vision.first_ball_on_line(
+            balls, start, (ux, uy), r_px, corridor=r_px * SIZING["auto_target_corridor_balls"]
+        )
+
+        if os.environ.get("POOL_AIM_DEBUG"):
+            log.info("Auto-target debug picture: %s", vision.debug_dump(rgb, balls, start, (ux, uy), r_px))
+
+        if not balls:
+            self.toast("P: no balls detected on the table")
+            return
+        if not found:
+            self.toast(f"P: {len(balls)} balls seen, none on the aim line")
+            return
+
+        fx, fy, _ = found
+        target = QtCore.QPointF(fx / dpr + ox, fy / dpr + oy)
+        self._place("p2", target, snap=False)
+        self.last_target = "p2"
+        self._snap_active = False
+        self._snap_endpoint = None
+        self.toast("8 circle moved to targeted ball")
+        self.update()
     def _drop_carried(self, pos: QtCore.QPointF):
         name = self.carrying
         self.carrying = None
