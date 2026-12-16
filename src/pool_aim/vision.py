@@ -327,6 +327,28 @@ def detect_target_and_path(rgb, cue_xy, r_px, balls):
     return best[1], best[2]
 
 
+def find_cue_ball(rgb, balls, r_px, exclude_xy=None):
+    """Pick the cue ball: the brightest, least coloured ball (cream white).
+
+    `exclude_xy` is a ball centre to skip (the target ball). Returns (cx, cy, strength) or None.
+    """
+    best = None
+    h, w = rgb.shape[:2]
+    rr = max(2, int(r_px * 0.6))
+    for b in balls:
+        if exclude_xy is not None and math.hypot(b[0] - exclude_xy[0], b[1] - exclude_xy[1]) <= r_px * 1.5:
+            continue
+        x, y = int(round(b[0])), int(round(b[1]))
+        patch = rgb[max(0, y - rr): min(h, y + rr + 1), max(0, x - rr): min(w, x + rr + 1)]
+        if patch.size == 0:
+            continue
+        mean = patch.reshape(-1, 3).mean(axis=0)
+        score = float(mean.min())  # white = all channels high; coloured / black balls score low
+        if score >= 150 and (best is None or score > best[0]):
+            best = (score, b)
+    return best[1] if best else None
+
+
 def first_ball_on_line(balls, start, direction, r_px, corridor=None):
     """Pick the first ball hit when travelling from `start` along unit vector `direction`.
 

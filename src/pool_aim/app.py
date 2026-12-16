@@ -38,7 +38,7 @@ SIZING = {
     "ball_radius_ratio": 0.0125,
     # Bank shots: the ball bounces this far AWAY from the table edge (the drawn border),
     # as a fraction of table width. 0.0075 = 0.75 % of the table width.
-    "bounce_gap_table": 0.02,
+    "bounce_gap_table": 0.0125,
     # Bank "stick to pocket": the line only locks onto a pocket when the shot really goes in,
     # i.e. the line passes within (pocket_radius * bank_snap_tol) of the pocket centre.
     # Smaller = stricter (0.5 very strict, 1.0 = anywhere inside the pocket circle).
@@ -104,6 +104,7 @@ SHORTCUTS = [
     ("7", "Bank: right rail → top-left pocket"),
     ("X", "Swap cue and object ball"),
     ("O / P", "Auto-target: C on the ball the game line hits, 8 along the direction that ball will travel"),
+    ("U", "Re-aim: keep C, point 8 along the game's new ball-path line"),
     ("G", "Toggle ghost ball + cut angle"),
     ("T", "Toggle red ball-width path on the bank line"),
     ("S", "Bank line sticks to pocket on / off"),
@@ -1030,6 +1031,7 @@ class Overlay(QtWidgets.QWidget):
             QtCore.Qt.Key_F2: self._toggle_panel,
             QtCore.Qt.Key_X: self.swap_balls,
             QtCore.Qt.Key_P: self.auto_target_ball,
+            QtCore.Qt.Key_U: self.adjust_aim_line,
             QtCore.Qt.Key_R: self.reset_all,
             QtCore.Qt.Key_C: self.cycle_theme,
             QtCore.Qt.Key_F1: self.toggle_help,
@@ -1233,6 +1235,64 @@ class Overlay(QtWidgets.QWidget):
         self._snap_active = False
         self._snap_endpoint = None
         self.toast("C on target ball, 8 on its path")
+        self.update()
+
+    def adjust_aim_line(self):
+        """Key U: keep C where it is, re-read the game's ball-path line and re-point 8 along it."""
+        import os
+
+        if not vision.available():
+            self.toast("Install opencv-python-headless + numpy for ball detection")
+            return
+        grabbed = self._grab_table_crop()
+        if grabbed is None:
+            self.toast("Could not read the screen")
+            return
+        rgb, dpr, (ox, oy) = grabbed
+
+        r_px = self.ball_radius * dpr
+        to_crop = lambda p: ((p.x() - ox) * dpr, (p.y() - oy) * dpr)  # noqa: E731
+        cl, ct, cr, cb = self._cushion_rect()
+        pad = r_px * 0.8
+        bounds = ((cl - ox) * dpr + pad, (ct - oy) * dpr + pad, (cr - ox) * dpr - pad, (cb - oy) * dpr - pad)
+        pockets = [(*to_crop(c), self.pocket_radius * dpr * 1.3) for c in self.pocket_centers()]
+        balls = vision.find_balls(
+            rgb, r_px, exclude=pockets, bounds=bounds, threshold=SIZING["auto_target_min_contrast"]
+        )
+
+        # The target ball is the one under C (C itself is NOT moved).
+        c_crop = to_crop(self.p1)
+        target = vision.nearest_ball(balls, c_crop, r_px * 2.5)
+        target_xy = (target[0], target[1]) if target is not None else c_crop
+        cue = vision.find_cue_ball(rgb, balls, r_px, exclude_xy=target_xy)
+        if cue is None:
+            self.toast("Could not find the cue ball")
+            return
+        found = vision.detect_target_and_path(rgb, (cue[0], cue[1]), r_px, [(target_xy[0], target_xy[1], r_px)])
+        if found is None:
+            self.toast("Could not find the game's ball-path line")
+            return
+        _, (ux, uy) = found
+        if os.environ.get("POOL_AIM_DEBUG"):
+            log.info("Adjust-aim debug picture: %s", vision.debug_dump(rgb, balls, target_xy, (ux, uy), r_px))
+
+        cl2, ct2, cr2, cb2 = self._cushion_rect()
+        dist_px = max(dist(self.p1, self.p2), 6 * self.ball_radius)
+        new = None
+        while dist_px >= 2 * self.ball_radius:
+            cand = QtCore.QPointF(self.p1.x() + ux * dist_px, self.p1.y() + uy * dist_px)
+            if cl2 <= cand.x() <= cr2 and ct2 <= cand.y() <= cb2:
+                new = cand
+                break
+            dist_px *= 0.9
+        if new is None:
+            self.toast("Ball path leaves the table too close to the ball")
+            return
+        self._place("p2", new, snap=False)
+        self.last_target = "p2"
+        self._snap_active = False
+        self._snap_endpoint = None
+        self.toast("8 circle re-aimed (C unchanged)")
         self.update()
 
     def _drop_carried(self, pos: QtCore.QPointF):
