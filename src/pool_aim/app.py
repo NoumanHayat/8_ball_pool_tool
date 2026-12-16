@@ -103,7 +103,7 @@ SHORTCUTS = [
     ("I / J / K / L, then 1-6", "Bank off top / left / bottom / right rail"),
     ("7", "Bank: right rail → top-left pocket"),
     ("X", "Swap cue and object ball"),
-    ("O / P", "Auto-target: centre C on cue ball and 8 on first ball touched by the game white aim line"),
+    ("O / P", "Auto-target: C on the ball the game line hits, 8 along the direction that ball will travel"),
     ("G", "Toggle ghost ball + cut angle"),
     ("T", "Toggle red ball-width path on the bank line"),
     ("S", "Bank line sticks to pocket on / off"),
@@ -1197,38 +1197,44 @@ class Overlay(QtWidgets.QWidget):
         if cue is not None:
             self.p1 = self._clamp_point_to_table(QtCore.QPointF(cue[0] / dpr + ox, cue[1] / dpr + oy))
 
-        # Use the game's actual white aiming guide, not the overlay's p1 -> p2
-        # direction. This avoids choosing a ball merely because it is near the old circle.
+        # The game draws a long line cue -> target ball, and a SHORT line leaving the target
+        # ball that shows where it will travel. C goes on the target ball, 8 goes along that
+        # short line (the direction the target ball will move), not along the arriving line.
         start = to_crop(self.p1)
-        direction = vision.detect_aim_direction(rgb, start, r_px)
-        if direction is None:
-            self.toast("Could not detect the white game aiming line")
+        found = vision.detect_target_and_path(rgb, start, r_px, balls)
+        if found is None:
+            if os.environ.get("POOL_AIM_DEBUG"):
+                log.info("Auto-target debug picture: %s", vision.debug_dump(rgb, balls, start, None, r_px))
+            self.toast("Could not find the game's ball-path line")
             return
-
-        ux, uy = direction
-        found = vision.first_ball_on_line(
-            balls, start, (ux, uy), r_px,
-            corridor=r_px * min(1.5, SIZING["auto_target_corridor_balls"])
-        )
+        (bx, by), (ux, uy) = found
 
         if os.environ.get("POOL_AIM_DEBUG"):
-            log.info("Auto-target debug picture: %s", vision.debug_dump(rgb, balls, start, (ux, uy), r_px))
+            log.info("Auto-target debug picture: %s", vision.debug_dump(rgb, balls, (bx, by), (ux, uy), r_px))
 
-        if not balls:
-            self.toast("P: no balls detected on the table")
-            return
-        if not found:
-            self.toast(f"P: {len(balls)} balls seen, none on the aim line")
-            return
+        # C circle onto the target ball
+        self.p1 = self._clamp_point_to_table(QtCore.QPointF(bx / dpr + ox, by / dpr + oy))
 
-        fx, fy, _ = found
-        target = QtCore.QPointF(fx / dpr + ox, fy / dpr + oy)
+        # 8 circle along the target ball's travel direction
+        cl2, ct2, cr2, cb2 = self._cushion_rect()
+        dist_px = max(6 * self.ball_radius, 2 * self.ball_radius)
+        target = None
+        while dist_px >= 2 * self.ball_radius:
+            cand = QtCore.QPointF(self.p1.x() + ux * dist_px, self.p1.y() + uy * dist_px)
+            if cl2 <= cand.x() <= cr2 and ct2 <= cand.y() <= cb2:
+                target = cand
+                break
+            dist_px *= 0.9
+        if target is None:
+            self.toast("Ball path leaves the table too close to the ball")
+            return
         self._place("p2", target, snap=False)
         self.last_target = "p2"
         self._snap_active = False
         self._snap_endpoint = None
-        self.toast("8 circle moved to targeted ball")
+        self.toast("C on target ball, 8 on its path")
         self.update()
+
     def _drop_carried(self, pos: QtCore.QPointF):
         name = self.carrying
         self.carrying = None
