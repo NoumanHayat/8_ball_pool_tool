@@ -38,11 +38,15 @@ SIZING = {
     "ball_radius_ratio": 0.0125,
     # Bank shots: the ball bounces this far AWAY from the table edge (the drawn border),
     # as a fraction of table width. 0.0075 = 0.75 % of the table width.
-    "bounce_gap_table": 0.02,
+    "bounce_gap_table": 0.025,
     # Bank "stick to pocket": the line only locks onto a pocket when the shot really goes in,
     # i.e. the line passes within (pocket_radius * bank_snap_tol) of the pocket centre.
     # Smaller = stricter (0.5 very strict, 1.0 = anywhere inside the pocket circle).
     "bank_snap_tol": 0.8,
+    # Double bank: after the first bank, the angle measured from the rail's perpendicular is
+    # multiplied by this on every later bounce. 1.0 = perfect mirror (no change),
+    # 0.95 = slightly steeper (V angle narrower), 0.9 = more. Above 1.0 widens it.
+    "bank_angle_factor": 0.95,
     # 3-line mode: side lines are this many ball-radii from the centre line (1.0 = ball edges).
     "side_line_balls": 1.0,
     # Red "ball path" (key T): ONE line along the main bank line, as wide as the ball,
@@ -103,7 +107,8 @@ SHORTCUTS = [
     ("I / J / K / L, then 1-6", "Bank off top / left / bottom / right rail"),
     ("7", "Bank: right rail → top-left pocket"),
     ("X", "Swap cue and object ball"),
-    ("O / P", "Auto-target: centre C on cue ball and 8 on first ball touched by the game white aim line"),
+    ("O / P", "Auto-target: C on the ball the game line hits, 8 along the direction that ball will travel"),
+    ("U", "Re-aim: keep C, point 8 along the game's new ball-path line"),
     ("G", "Toggle ghost ball + cut angle"),
     ("T", "Toggle red ball-width path on the bank line"),
     ("S", "Bank line sticks to pocket on / off"),
@@ -155,6 +160,58 @@ def _pt(p: geometry.Point) -> QtCore.QPointF:
 
 def _xy(p: QtCore.QPointF) -> geometry.Point:
     return (p.x(), p.y())
+
+
+def _bank_segments(start, direction, rect, max_banks=2, angle_factor=1.0):
+    """Trace a ray bouncing off the rails of ``rect`` (left, top, right, bottom).
+
+    The first bounce is a perfect mirror. On every later bounce the angle measured from the
+    rail's perpendicular is multiplied by ``angle_factor`` (<1 narrows the V, >1 widens it).
+    Returns one (from, to) segment per rail hit.
+    """
+    vx, vy = direction
+    if not (math.isfinite(vx) and math.isfinite(vy)) or (vx == 0 and vy == 0):
+        return []
+    n = math.hypot(vx, vy)
+    vx, vy = vx / n, vy / n
+    left, top, right, bottom = rect
+    cx, cy = start
+    segments = []
+    for bounce in range(max(0, max_banks)):
+        candidates = []
+        if vx > 0:
+            candidates.append(((right - cx) / vx, "x"))
+        elif vx < 0:
+            candidates.append(((left - cx) / vx, "x"))
+        if vy > 0:
+            candidates.append(((bottom - cy) / vy, "y"))
+        elif vy < 0:
+            candidates.append(((top - cy) / vy, "y"))
+        valid = [c for c in candidates if c[0] > 1e-3]
+        if not valid:
+            break
+        t, axis = min(valid, key=lambda c: c[0])
+        hit = (cx + vx * t, cy + vy * t)
+        segments.append(((cx, cy), hit))
+        if axis == "x":
+            vx = -vx
+        else:
+            vy = -vy
+        if bounce >= 1 and angle_factor != 1.0:
+            # angle away from the rail's perpendicular (x for side rails, y for top/bottom)
+            if axis == "x":
+                phi = math.atan2(abs(vy), abs(vx))
+            else:
+                phi = math.atan2(abs(vx), abs(vy))
+            phi = min(phi * angle_factor, math.pi / 2 - 0.01)
+            along, perp = math.sin(phi), math.cos(phi)
+            sx, sy = (1 if vx >= 0 else -1), (1 if vy >= 0 else -1)
+            if axis == "x":
+                vx, vy = sx * perp, sy * along
+            else:
+                vx, vy = sx * along, sy * perp
+        cx, cy = hit
+    return segments
 
 
 class Grip:
@@ -537,7 +594,7 @@ class Overlay(QtWidgets.QWidget):
         """Centre line: from circle 1 through circle 2, bouncing off the ball-centre rail."""
         rect = self._path_rect()
         start = geometry.clamp_to_rect(_xy(self.p1), rect)
-        segs = geometry.bank_segments(start, (vx, vy), rect, max_banks)
+        segs = _bank_segments(start, (vx, vy), rect, max_banks, SIZING["bank_angle_factor"])
         return [(_pt(p), _pt(q)) for p, q in segs]
 
     def _side_bank_paths(self, vx, vy, max_banks):
@@ -549,7 +606,7 @@ class Overlay(QtWidgets.QWidget):
         for sign in (-1, 1):
             start = (self.p1.x() + px * off * sign, self.p1.y() + py * off * sign)
             start = geometry.clamp_to_rect(start, rect)
-            segs = geometry.bank_segments(start, (vx, vy), rect, max_banks)
+            segs = _bank_segments(start, (vx, vy), rect, max_banks, SIZING["bank_angle_factor"])
             paths.append([(_pt(p), _pt(q)) for p, q in segs])
         return paths
 
@@ -1030,6 +1087,7 @@ class Overlay(QtWidgets.QWidget):
             QtCore.Qt.Key_F2: self._toggle_panel,
             QtCore.Qt.Key_X: self.swap_balls,
             QtCore.Qt.Key_P: self.auto_target_ball,
+            QtCore.Qt.Key_U: self.adjust_aim_line,
             QtCore.Qt.Key_R: self.reset_all,
             QtCore.Qt.Key_C: self.cycle_theme,
             QtCore.Qt.Key_F1: self.toggle_help,
@@ -1197,38 +1255,102 @@ class Overlay(QtWidgets.QWidget):
         if cue is not None:
             self.p1 = self._clamp_point_to_table(QtCore.QPointF(cue[0] / dpr + ox, cue[1] / dpr + oy))
 
-        # Use the game's actual white aiming guide, not the overlay's p1 -> p2
-        # direction. This avoids choosing a ball merely because it is near the old circle.
+        # The game draws a long line cue -> target ball, and a SHORT line leaving the target
+        # ball that shows where it will travel. C goes on the target ball, 8 goes along that
+        # short line (the direction the target ball will move), not along the arriving line.
         start = to_crop(self.p1)
-        direction = vision.detect_aim_direction(rgb, start, r_px)
-        if direction is None:
-            self.toast("Could not detect the white game aiming line")
+        found = vision.detect_target_and_path(rgb, start, r_px, balls)
+        if found is None:
+            if os.environ.get("POOL_AIM_DEBUG"):
+                log.info("Auto-target debug picture: %s", vision.debug_dump(rgb, balls, start, None, r_px))
+            self.toast("Could not find the game's ball-path line")
             return
-
-        ux, uy = direction
-        found = vision.first_ball_on_line(
-            balls, start, (ux, uy), r_px,
-            corridor=r_px * min(1.5, SIZING["auto_target_corridor_balls"])
-        )
+        (bx, by), (ux, uy) = found
 
         if os.environ.get("POOL_AIM_DEBUG"):
-            log.info("Auto-target debug picture: %s", vision.debug_dump(rgb, balls, start, (ux, uy), r_px))
+            log.info("Auto-target debug picture: %s", vision.debug_dump(rgb, balls, (bx, by), (ux, uy), r_px))
 
-        if not balls:
-            self.toast("P: no balls detected on the table")
-            return
-        if not found:
-            self.toast(f"P: {len(balls)} balls seen, none on the aim line")
-            return
+        # C circle onto the target ball
+        self.p1 = self._clamp_point_to_table(QtCore.QPointF(bx / dpr + ox, by / dpr + oy))
 
-        fx, fy, _ = found
-        target = QtCore.QPointF(fx / dpr + ox, fy / dpr + oy)
+        # 8 circle along the target ball's travel direction
+        cl2, ct2, cr2, cb2 = self._cushion_rect()
+        dist_px = max(6 * self.ball_radius, 2 * self.ball_radius)
+        target = None
+        while dist_px >= 2 * self.ball_radius:
+            cand = QtCore.QPointF(self.p1.x() + ux * dist_px, self.p1.y() + uy * dist_px)
+            if cl2 <= cand.x() <= cr2 and ct2 <= cand.y() <= cb2:
+                target = cand
+                break
+            dist_px *= 0.9
+        if target is None:
+            self.toast("Ball path leaves the table too close to the ball")
+            return
         self._place("p2", target, snap=False)
         self.last_target = "p2"
         self._snap_active = False
         self._snap_endpoint = None
-        self.toast("8 circle moved to targeted ball")
+        self.toast("C on target ball, 8 on its path")
         self.update()
+
+    def adjust_aim_line(self):
+        """Key U: keep C where it is, re-read the game's ball-path line and re-point 8 along it."""
+        import os
+
+        if not vision.available():
+            self.toast("Install opencv-python-headless + numpy for ball detection")
+            return
+        grabbed = self._grab_table_crop()
+        if grabbed is None:
+            self.toast("Could not read the screen")
+            return
+        rgb, dpr, (ox, oy) = grabbed
+
+        r_px = self.ball_radius * dpr
+        to_crop = lambda p: ((p.x() - ox) * dpr, (p.y() - oy) * dpr)  # noqa: E731
+        cl, ct, cr, cb = self._cushion_rect()
+        pad = r_px * 0.8
+        bounds = ((cl - ox) * dpr + pad, (ct - oy) * dpr + pad, (cr - ox) * dpr - pad, (cb - oy) * dpr - pad)
+        pockets = [(*to_crop(c), self.pocket_radius * dpr * 1.3) for c in self.pocket_centers()]
+        balls = vision.find_balls(
+            rgb, r_px, exclude=pockets, bounds=bounds, threshold=SIZING["auto_target_min_contrast"]
+        )
+
+        # The target ball is the one under C (C itself is NOT moved).
+        c_crop = to_crop(self.p1)
+        target = vision.nearest_ball(balls, c_crop, r_px * 2.5)
+        target_xy = (target[0], target[1]) if target is not None else c_crop
+        cue = vision.find_cue_ball(rgb, balls, r_px, exclude_xy=target_xy)
+        if cue is None:
+            self.toast("Could not find the cue ball")
+            return
+        found = vision.detect_target_and_path(rgb, (cue[0], cue[1]), r_px, [(target_xy[0], target_xy[1], r_px)])
+        if found is None:
+            self.toast("Could not find the game's ball-path line")
+            return
+        _, (ux, uy) = found
+        if os.environ.get("POOL_AIM_DEBUG"):
+            log.info("Adjust-aim debug picture: %s", vision.debug_dump(rgb, balls, target_xy, (ux, uy), r_px))
+
+        cl2, ct2, cr2, cb2 = self._cushion_rect()
+        dist_px = max(dist(self.p1, self.p2), 6 * self.ball_radius)
+        new = None
+        while dist_px >= 2 * self.ball_radius:
+            cand = QtCore.QPointF(self.p1.x() + ux * dist_px, self.p1.y() + uy * dist_px)
+            if cl2 <= cand.x() <= cr2 and ct2 <= cand.y() <= cb2:
+                new = cand
+                break
+            dist_px *= 0.9
+        if new is None:
+            self.toast("Ball path leaves the table too close to the ball")
+            return
+        self._place("p2", new, snap=False)
+        self.last_target = "p2"
+        self._snap_active = False
+        self._snap_endpoint = None
+        self.toast("8 circle re-aimed (C unchanged)")
+        self.update()
+
     def _drop_carried(self, pos: QtCore.QPointF):
         name = self.carrying
         self.carrying = None

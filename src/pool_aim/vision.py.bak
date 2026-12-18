@@ -1,9 +1,10 @@
 """Optional ball finder for Pool Aim.
 
-Used only when you click to drop a circle with "Auto-centre on ball" switched on, or when
-you press P (auto-target). It looks at one small screenshot, finds the ball(s) there, and
-returns the centre. Nothing is saved, sent anywhere, or kept afterwards
-(except a debug picture if you set the environment variable POOL_AIM_DEBUG=1).
+Used only when you click to drop a circle with "Auto-centre on ball" switched on, when
+you press P (auto-target), or when you use React shot (E / W / U). It looks at one small
+screenshot, finds the ball(s) there, and returns the centre. Nothing is saved, sent
+anywhere, or kept afterwards (except a debug picture if you set the environment variable
+POOL_AIM_DEBUG=1).
 
 Needs:  pip install opencv-python-headless numpy
 """
@@ -95,7 +96,7 @@ def _by_colour(rgb, click, r_px):
 
 
 # ---------------------------------------------------------------------------
-#  All balls on the table (used by P / auto-target)
+#  All balls on the table (used by P / auto-target and React shot)
 # ---------------------------------------------------------------------------
 def _ellipse(k):
     k = max(1, int(k))
@@ -164,11 +165,16 @@ def find_balls(rgb, r_px, exclude=(), bounds=None, threshold=38.0):
     return kept
 
 
-def detect_aim_direction(rgb, start, r_px, max_start_distance=None):
+def detect_aim_direction(rgb, start, r_px, max_start_distance=None, balls=None, ignore_balls=False):
     """Detect the game's bright, low-saturation aiming line near the cue-ball centre.
 
     Returns a unit direction (ux, uy), oriented away from `start`, or None.
     The overlay's own line must be hidden during capture so this detects the game guide.
+
+    ignore_balls=False (bank shot / auto-target): lines that run into another ball are
+        dropped, because they are the line ARRIVING at a target ball.
+    ignore_balls=True (React shot): keep them. There the line leaving the cue ball is
+        exactly what we want, whether it runs straight into a ball or off a rail first.
     """
     h, w = rgb.shape[:2]
     if h < 2 or w < 2:
@@ -193,7 +199,7 @@ def detect_aim_direction(rgb, start, r_px, max_start_distance=None):
     sx, sy = float(start[0]), float(start[1])
     max_near = max_start_distance if max_start_distance is not None else r_px * 3.5
     candidates = []
-    for item in lines[:, 0, :]:
+    for item in lines.reshape(-1, 4):
         x1, y1, x2, y2 = map(float, item)
         dx, dy = x2 - x1, y2 - y1
         length = math.hypot(dx, dy)
@@ -212,12 +218,145 @@ def detect_aim_direction(rgb, start, r_px, max_start_distance=None):
         if nearest_along > max_near or max(t1, t2) <= 0:
             continue
         score = length - side * 2.0 - nearest_along * 1.5
-        candidates.append((score, ux, uy))
+        candidates.append((score, ux, uy, nearest_along, max(t1, t2)))
 
     if not candidates:
         return None
-    _, ux, uy = max(candidates, key=lambda v: v[0])
+
+    if ignore_balls:
+        clean = candidates
+    else:
+        # The game draws TWO white lines around the target ball: a long one ARRIVING from the
+        # cue ball and a short one LEAVING the ball. The arriving line, followed in the direction
+        # we picked, runs back into the cue ball (and the cue stick's studs). The outgoing line
+        # runs into empty felt. So drop any candidate that has another ball sitting along it.
+        others = list(balls) if balls else []
+        if others:
+            nearest_b = min(others, key=lambda b: math.hypot(b[0] - sx, b[1] - sy))
+            if math.hypot(nearest_b[0] - sx, nearest_b[1] - sy) <= r_px * 2.5:
+                others.remove(nearest_b)
+
+        def runs_into_ball(ux, uy, far):
+            for bx, by, _s in others:
+                along = (bx - sx) * ux + (by - sy) * uy
+                side = abs((bx - sx) * uy - (by - sy) * ux)
+                if r_px * 1.5 < along <= far + r_px * 2 and side <= r_px * 1.2:
+                    return True
+            return False
+
+        clean = [c for c in candidates if not runs_into_ball(c[1], c[2], c[4])]
+        if not clean:
+            return None  # only the arriving line was seen; better to say so than aim backwards
+    close = [c for c in clean if c[3] <= r_px * 1.6]
+    pool = close if close else clean
+    _, ux, uy, _, _ = max(pool, key=lambda v: v[0])
     return (float(ux), float(uy))
+
+
+def detect_target_and_path(rgb, cue_xy, r_px, balls):
+    """Find the ball the game's guide hits, and the direction that ball will travel.
+
+    The game draws a long line from the cue ball to the target ball (plus a small ring),
+    and a SHORT line starting at the target ball's centre showing where that ball will go.
+    This looks for that short line: a white segment with one end on a ball (not the cue ball)
+    that points away from the cue ball.
+
+    Returns ((ball_cx, ball_cy), (ux, uy)) in crop pixels, or None.
+    """
+    h, w = rgb.shape[:2]
+    if h < 2 or w < 2 or not balls:
+        return None
+
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    mask = ((gray >= 175) & (hsv[:, :, 1] <= 105)).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _ellipse(3))
+
+    min_len = max(int(r_px * 2.2), 12)
+    lines = cv2.HoughLinesP(
+        mask, 1, np.pi / 180.0,
+        threshold=max(14, int(r_px * 1.2)),
+        minLineLength=min_len,
+        maxLineGap=max(5, int(r_px * 1.0)),
+    )
+    if lines is None:
+        return None
+
+    cx0, cy0 = float(cue_xy[0]), float(cue_xy[1])
+    # drop the cue ball itself from the candidate target balls
+    targets = [b for b in balls if math.hypot(b[0] - cx0, b[1] - cy0) > r_px * 1.5]
+    if not targets:
+        return None
+
+    def seg_dist(px, py, x1, y1, x2, y2):
+        dx, dy = x2 - x1, y2 - y1
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-9:
+            return math.hypot(px - x1, py - y1)
+        t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+        return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+    best = None  # (score, ball, (ux, uy))
+    for item in lines.reshape(-1, 4):
+        x1, y1, x2, y2 = map(float, item)
+        length = math.hypot(x2 - x1, y2 - y1)
+        if length < min_len:
+            continue
+        ux, uy = (x2 - x1) / length, (y2 - y1) / length
+        for bx, by, _s in targets:
+            # which way would the ball travel? away from the cue ball
+            away_x, away_y = bx - cx0, by - cy0
+            # Hough often merges the arriving line and the short outgoing line into ONE long
+            # segment running through the ball centre. Then the ball sits inside the segment
+            # and the outgoing part is the piece beyond it.
+            side = abs((bx - x1) * uy - (by - y1) * ux)
+            along = (bx - x1) * ux + (by - y1) * uy
+            ends = [(x1, y1, x2, y2), (x2, y2, x1, y1)]
+            if side <= r_px * 0.6 and r_px * 1.4 < along < length - r_px * 1.4:
+                ends = [(bx, by, x2, y2), (bx, by, x1, y1)]
+            for (px, py, qx, qy) in ends:
+                d_end = math.hypot(px - bx, py - by)
+                if d_end > r_px * 1.4:
+                    continue
+                dirx, diry = qx - px, qy - py
+                dl = math.hypot(dirx, diry)
+                if dl < r_px * 3.0:
+                    continue
+                dirx, diry = dirx / dl, diry / dl
+                if dirx * away_x + diry * away_y <= 0:
+                    continue  # points back towards the cue ball
+                if math.hypot(qx - cx0, qy - cy0) <= math.hypot(px - cx0, py - cy0) + r_px:
+                    continue  # runs back to the cue ball: this is the arriving line
+                if seg_dist(cx0, cy0, px, py, qx, qy) < r_px * 1.2:
+                    continue  # passes through the cue ball
+                score = dl - d_end * 2.0
+                if best is None or score > best[0]:
+                    best = (score, (bx, by), (dirx, diry))
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def find_cue_ball(rgb, balls, r_px, exclude_xy=None):
+    """Pick the cue ball: the brightest, least coloured ball (cream white).
+
+    `exclude_xy` is a ball centre to skip (the target ball). Returns (cx, cy, strength) or None.
+    """
+    best = None
+    h, w = rgb.shape[:2]
+    rr = max(2, int(r_px * 0.6))
+    for b in balls:
+        if exclude_xy is not None and math.hypot(b[0] - exclude_xy[0], b[1] - exclude_xy[1]) <= r_px * 1.5:
+            continue
+        x, y = int(round(b[0])), int(round(b[1]))
+        patch = rgb[max(0, y - rr): min(h, y + rr + 1), max(0, x - rr): min(w, x + rr + 1)]
+        if patch.size == 0:
+            continue
+        mean = patch.reshape(-1, 3).mean(axis=0)
+        score = float(mean.min())  # white = all channels high; coloured / black balls score low
+        if score >= 150 and (best is None or score > best[0]):
+            best = (score, b)
+    return best[1] if best else None
 
 
 def first_ball_on_line(balls, start, direction, r_px, corridor=None):
@@ -244,6 +383,8 @@ def first_ball_on_line(balls, start, direction, r_px, corridor=None):
         if best is None or along < best[0]:
             best = (along, b)
     return best[1] if best else None
+
+
 def nearest_ball(balls, point, max_dist):
     """Return the ball closest to `point` if it is within `max_dist`, else None."""
     best = None
@@ -252,6 +393,8 @@ def nearest_ball(balls, point, max_dist):
         if d <= max_dist and (best is None or d < best[0]):
             best = (d, b)
     return best[1] if best else None
+
+
 def debug_dump(rgb, balls, start=None, direction=None, r_px=10.0):
     """Save a picture of what was seen to <temp>/pool_aim_debug.png and return the path."""
     img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR).copy()

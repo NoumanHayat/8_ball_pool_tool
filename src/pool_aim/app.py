@@ -2,8 +2,8 @@
 
 A transparent always-on-top overlay: it draws guides on screen and never injects into
 or modifies any other process. Only if you switch on "Auto-centre on ball" (or press P for
-auto-target) does it take a small screenshot at that moment to find a ball's centre
-(see vision.py).
+auto-target, or use React shot) does it take a small screenshot at that moment to find a
+ball's centre (see vision.py).
 """
 
 from __future__ import annotations
@@ -35,10 +35,12 @@ SIZING = {
     # on the cushion rectangle, so with inset == pocket_radius the outer box wraps every pocket.
     "cushion_inset": 14.0,
     # Ball radius as a fraction of the outer table width.
-    "ball_radius_ratio": 0.0125,
+    # Measured from your screenshots: the old 0.0125 made the overlay ball ~15% smaller than the game ball.
+    # Live tuning: press . to grow / , to shrink (Shift = bigger step).
+    "ball_radius_ratio": 0.0135,
     # Bank shots: the ball bounces this far AWAY from the table edge (the drawn border),
     # as a fraction of table width. 0.0075 = 0.75 % of the table width.
-    "bounce_gap_table": 0.0125,
+    "bounce_gap_table": 0.016,
     # Bank "stick to pocket": the line only locks onto a pocket when the shot really goes in,
     # i.e. the line passes within (pocket_radius * bank_snap_tol) of the pocket centre.
     # Smaller = stricter (0.5 very strict, 1.0 = anywhere inside the pocket circle).
@@ -50,12 +52,21 @@ SIZING = {
     "three_line_color": (255, 40, 40),
     "three_line_alpha": 120,  # 0-255, lower = more see-through
     "three_line_ball_scale": 1.0,  # 1.0 = exactly the ball's width, 0.8 = a bit narrower
-    # Size of the two aim circles (C and 8) in pixels. Smaller number = smaller circle.
+    # Size of the aim circles (C, A / 8 and T) in pixels. Smaller number = smaller circle.
     "circle_radius": 13.0,
     # Auto-target (key P): how far off the aim line (in ball radii) a ball may be and still
     # count as "being targeted", and how different it must look from the felt (0-441).
     "auto_target_corridor_balls": 2.1,
     "auto_target_min_contrast": 38.0,
+    # React shot (key E)
+    "react_max_banks": 3,  # max rail hits for the cue-ball line
+    "react_target_banks": 2,  # max rail hits for the target-ball line
+    "react_pocket_tol": 1.0,  # target line "goes in" if it misses pocket centre by < radius * this
+    "react_target_color": (0, 0, 0),
+    # Dotted circle at T (the cue ball at the moment it touches T). 1.0 = real ball size.
+    # Bigger values draw a larger circle that is slid back along the cue line so it still just
+    # touches the T ball. Only the drawing changes: the shot maths always uses the real contact point.
+    "impact_circle_scale": 1.0,
     # Drawing / interaction
     "corner_radius": 22.0,
     "border_width": 3,
@@ -69,18 +80,20 @@ SIZING = {
 }
 
 DEFAULT_FLAGS = {
-    "lines": True,
+    "lines": False,
     "single": True,
     "bank": True,
-    "double_bank": True,
+    "double_bank": False,
     "three_line": False,
-    "ghost": True,
-    "hud": True,
-    "animate": True,
-    "snap": True,
-    "bank_snap": True,
+    "ghost": False,
+    "hud": False,
+    "animate": False,
+    "snap": False,
+    "bank_snap": False,
     "auto_size": False,
-    "ball_detect": False,
+    "ball_detect": True,
+    "react_shot": True,
+    "hide_circles": False,
 }
 FLAG_LABELS = [
     ("lines", "Pocket lines"),
@@ -95,6 +108,8 @@ FLAG_LABELS = [
     ("bank_snap", "Bank line sticks to pocket"),
     ("auto_size", "Auto size (all sides together)"),
     ("ball_detect", "Auto-centre on ball (reads screen)"),
+    ("react_shot", "React shot (hides bank / double bank)"),
+    ("hide_circles", "Hide all circles"),
 ]
 SHORTCUTS = [
     ("Enter", "Lock / unlock the table"),
@@ -105,6 +120,14 @@ SHORTCUTS = [
     ("X", "Swap cue and object ball"),
     ("O / P", "Auto-target: C on the ball the game line hits, 8 along the direction that ball will travel"),
     ("U", "Re-aim: keep C, point 8 along the game's new ball-path line"),
+    ("E", "React shot: C on cue ball, A sets angle, T on target ball"),
+    ("Y", "Hide / show all circles"),
+    ("U (React shot)", "Match line to the game line"),
+    ("Left / Right", "React shot: turn T ball path (angle 1), Shift = bigger step"),
+    ("Up / Down", "React shot: turn T ball after rail bounce (angle 2)"),
+    ("0", "Reset both T ball angles to 0"),
+    (", / .", "Make the overlay balls smaller / bigger (Shift = bigger step)"),
+    ("W", "React shot: re-lock C onto the white ball"),
     ("G", "Toggle ghost ball + cut angle"),
     ("T", "Toggle red ball-width path on the bank line"),
     ("S", "Bank line sticks to pocket on / off"),
@@ -216,6 +239,10 @@ class Overlay(QtWidgets.QWidget):
         self.locked = False
         self.show_help = False
         self.line_thickness = SIZING["line_thickness"]
+        # Two tuning angles for the T ball path in React shot (degrees, + = clockwise on screen)
+        self.ball_ratio = SIZING["ball_radius_ratio"]  # ball radius / table width, tune live with , and .
+        self.angle_t = 0.0  # turns the direction T leaves with, right after the hit
+        self.angle_bank = 0.0  # extra turn applied every time the T ball bounces off a rail
         self.window_opacity = 0.95
         self.color_universal = QtGui.QColor(255, 255, 255)
         self.setWindowOpacity(self.window_opacity)
@@ -236,7 +263,7 @@ class Overlay(QtWidgets.QWidget):
 
         self.menu_button = QtWidgets.QPushButton("☰", self)
         self.menu_button.setFixedSize(44, 44)
-        self.menu_button.setToolTip("Settings (O)")
+        self.menu_button.setToolTip("Settings (F2)")
         self.menu_button.setStyleSheet(
             "QPushButton{border-radius:22px;background:rgba(24,26,33,235);color:white;"
             "border:1px solid rgba(255,255,255,90);font-size:18px;}"
@@ -264,7 +291,7 @@ class Overlay(QtWidgets.QWidget):
 
     @property
     def ball_radius(self) -> float:
-        return self.table_rect.width() * SIZING["ball_radius_ratio"]
+        return self.table_rect.width() * self.ball_ratio
 
     def reset_layout(self):
         self.table_rect = QtCore.QRectF(*SIZING["default_table"])
@@ -278,6 +305,7 @@ class Overlay(QtWidgets.QWidget):
         r = self.table_rect
         self.p1 = QtCore.QPointF(r.left() + r.width() * 0.25, r.center().y())
         self.p2 = QtCore.QPointF(r.right() - r.width() * 0.25, r.center().y())
+        self.p3 = QtCore.QPointF(r.center().x() + r.width() * 0.1, r.top() + r.height() * 0.3)
         self.marker = QtCore.QPointF(r.center())
 
     def _sync_timer(self):
@@ -308,6 +336,9 @@ class Overlay(QtWidgets.QWidget):
                 sw.blockSignals(True)
                 sw.setChecked(value)
                 sw.blockSignals(False)
+        if name == "react_shot" and value:
+            # let the overlay repaint first, then lock C onto the white ball
+            QtCore.QTimer.singleShot(60, self.lock_cue_ball)
         if notify:
             label = dict(FLAG_LABELS)[name]
             self.toast(f"{label}: {'ON' if value else 'OFF'}")
@@ -347,6 +378,10 @@ class Overlay(QtWidgets.QWidget):
             v, "Overlay opacity", 30, 100, int(self.window_opacity * 100), self._on_opacity_changed
         )
 
+        self._angle_widgets = {}
+        self._add_angle_slider(v, "T ball angle 1", "angle_t")
+        self._add_angle_slider(v, "T ball angle 2 (bank)", "angle_bank")
+
         v.addWidget(QtWidgets.QLabel("Colour theme"))
         sw_row = QtWidgets.QHBoxLayout()
         sw_row.setSpacing(6)
@@ -377,6 +412,7 @@ class Overlay(QtWidgets.QWidget):
             [
                 ("Swap balls (X)", self.swap_balls),
                 ("Auto-target (P)", self.auto_target_ball),
+                ("Lock C on white (W)", self.lock_cue_ball),
                 ("Reset (R)", self.reset_all),
                 ("Save", self.save_config),
                 ("Load", self.load_config),
@@ -389,8 +425,9 @@ class Overlay(QtWidgets.QWidget):
             grid.addWidget(b, i // 2, i % 2)
         v.addLayout(grid)
 
-        note = QtWidgets.QLabel("Screen is read only on Auto-centre click or P · no network")
+        note = QtWidgets.QLabel("Screen is read only on Auto-centre click, P or React shot · no network")
         note.setObjectName("muted")
+        note.setWordWrap(True)
         v.addWidget(note)
         self.panel.setFixedWidth(300)
 
@@ -406,7 +443,39 @@ class Overlay(QtWidgets.QWidget):
         layout.addLayout(h)
         return s
 
+    def _add_angle_slider(self, layout, label, attr):
+        h = QtWidgets.QHBoxLayout()
+        h.addWidget(QtWidgets.QLabel(label), 1)
+        val = QtWidgets.QLabel(f"{getattr(self, attr):+.1f}°")
+        val.setFixedWidth(46)
+        s = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        s.setRange(-200, 200)  # tenths of a degree: -20.0 .. +20.0
+        s.setValue(int(round(getattr(self, attr) * 10)))
+        s.setFixedWidth(100)
+        s.valueChanged.connect(lambda v, a=attr: self.set_angle(a, v / 10.0, from_slider=True))
+        h.addWidget(val)
+        h.addWidget(s)
+        layout.addLayout(h)
+        self._angle_widgets[attr] = (s, val)
+
+    def set_angle(self, attr, value, from_slider=False, notify=False):
+        value = max(-20.0, min(20.0, round(value, 1)))
+        setattr(self, attr, value)
+        s, lab = self._angle_widgets.get(attr, (None, None)) if hasattr(self, "_angle_widgets") else (None, None)
+        if lab is not None:
+            lab.setText(f"{value:+.1f}°")
+        if s is not None and not from_slider:
+            s.blockSignals(True)
+            s.setValue(int(round(value * 10)))
+            s.blockSignals(False)
+        if notify:
+            name = "T angle 1" if attr == "angle_t" else "T angle 2 (bank)"
+            self.toast(f"{name}: {value:+.1f}°")
+        self.update()
+
     def _sync_panel(self):
+        for attr in ("angle_t", "angle_bank"):
+            self.set_angle(attr, getattr(self, attr))
         for key, sw in self._switches.items():
             sw.blockSignals(True)
             sw.setChecked(self.flags[key])
@@ -586,6 +655,189 @@ class Overlay(QtWidgets.QWidget):
         self.locked = not self.locked
         self.toast("Locked 🔒" if self.locked else "Unlocked 🔓")
 
+    # ---------------- React shot -----------------
+    @staticmethod
+    def _segment_circle_hit(a, b, c, r):
+        """Fraction t (0-1) along a->b where a circle of radius r around c is first touched, else None."""
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        fx, fy = a[0] - c[0], a[1] - c[1]
+        qa = dx * dx + dy * dy
+        if qa < 1e-9:
+            return None
+        qb = 2 * (fx * dx + fy * dy)
+        qc = fx * fx + fy * fy - r * r
+        disc = qb * qb - 4 * qa * qc
+        if disc < 0:
+            return None
+        t = (-qb - math.sqrt(disc)) / (2 * qa)
+        return t if 0.0 <= t <= 1.0 else None
+
+    @staticmethod
+    def _rotate(v, degrees):
+        """Rotate vector v by `degrees` (positive = clockwise on screen)."""
+        if not degrees:
+            return v
+        a = math.radians(degrees)
+        c, s_ = math.cos(a), math.sin(a)
+        return (v[0] * c - v[1] * s_, v[0] * s_ + v[1] * c)
+
+    def _bounce_path(self, start, v, rect, max_banks, bank_deg):
+        """Like geometry.bank_segments, but turns the ball by `bank_deg` after every rail hit (angle 2)."""
+        left, top, right, bottom = rect
+        pos, (vx, vy) = start, v
+        out = []
+        for _ in range(max(0, max_banks)):
+            seg = geometry.bank_segments(pos, (vx, vy), rect, 1)
+            if not seg:
+                break
+            a, b = seg[0]
+            out.append((a, b))
+            vertical_rail = abs(b[0] - left) < 1e-4 or abs(b[0] - right) < 1e-4
+            if vertical_rail:
+                vx = -vx
+            else:
+                vy = -vy
+            if bank_deg:
+                rx, ry = self._rotate((vx, vy), bank_deg)
+                inward = rx * vx > 0 if vertical_rail else ry * vy > 0
+                if inward:  # never turn the ball back into the rail
+                    vx, vy = rx, ry
+            pos = b
+        return out
+
+    def _react_geometry(self):
+        """Returns (cue_segments, impact_point, target_segments, target_pocket_point).
+
+        The cue-ball line runs from C through A and bounces off the rails until the cue
+        ball touches the target ball (T). The target ball then leaves along the line from
+        the cue ball's centre at impact through its own centre.
+        """
+        dx, dy = self.p2.x() - self.p1.x(), self.p2.y() - self.p1.y()
+        length = math.hypot(dx, dy)
+        if length < 1e-6:
+            return [], None, [], None
+        v = (dx / length, dy / length)
+        rect = self._path_rect()
+        start = geometry.clamp_to_rect(_xy(self.p1), rect)
+        raw = geometry.bank_segments(start, v, rect, SIZING["react_max_banks"])
+
+        target = _xy(self.p3)
+        cue_segs, impact = [], None
+        for a, b in raw:
+            t = self._segment_circle_hit(a, b, target, 2 * self.ball_radius)
+            if t is not None:
+                impact = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                cue_segs.append((a, impact))
+                break
+            cue_segs.append((a, b))
+        cue_out = [(_pt(a), _pt(b)) for a, b in cue_segs]
+        if impact is None:
+            return cue_out, None, [], None
+
+        u = geometry.unit(impact, target)
+        if u == (0.0, 0.0):
+            return cue_out, impact, [], None
+        u = self._rotate(u, self.angle_t)  # angle 1: tuning of the direction T leaves with
+
+        # Does the target ball go straight into a pocket?
+        tol = self.pocket_radius * SIZING["react_pocket_tol"]
+        best = None
+        for pk in geometry.pocket_centers(self._cushion_rect()):
+            wx, wy = pk[0] - target[0], pk[1] - target[1]
+            along = wx * u[0] + wy * u[1]
+            miss = abs(wx * u[1] - wy * u[0])
+            if along > 2 * self.ball_radius and miss <= tol and (best is None or along < best[0]):
+                best = (along, pk)
+        if best is not None:
+            return cue_out, impact, [(_pt(target), _pt(best[1]))], _pt(best[1])
+
+        # Otherwise it travels to the rail and bounces.
+        tstart = geometry.clamp_to_rect(target, rect)
+        segs = self._bounce_path(tstart, u, rect, SIZING["react_target_banks"], self.angle_bank)
+        out = []
+        if segs:
+            out = [(_pt(target), _pt(segs[0][1]))] + [(_pt(a), _pt(b)) for a, b in segs[1:]]
+        return cue_out, impact, out, None
+
+    def _paint_react(self, painter, thick):
+        cue_segs, impact, tgt_segs, pocket = self._react_geometry()
+        bank_pen = QtGui.QPen(self.color_universal, max(2, thick + 1), cap=QtCore.Qt.RoundCap)
+        for i, (s, e2) in enumerate(cue_segs):
+            self._draw_shadow_line(painter, s, e2, narrow=True)
+            painter.setPen(bank_pen)
+            painter.drawLine(s, e2)
+            self._draw_flow(painter, s, e2, speed=60 + 10 * i)
+            if i < len(cue_segs) - 1:
+                painter.setBrush(self._rgba(200))
+                painter.setPen(QtCore.Qt.NoPen)
+                self._circle(painter, e2, 2.5, 2.5)
+
+        # cue ball at the moment it touches the target
+        if impact is not None:
+            painter.setBrush(self._rgba(40))
+            painter.setPen(QtGui.QPen(self._rgba(255), 1.8, QtCore.Qt.DotLine))
+            scale = SIZING["impact_circle_scale"]
+            r_imp = self.ball_radius * scale
+            centre = _pt(impact)
+            if scale > 1.0 and cue_segs:
+                # slide the bigger circle back along the cue line so it touches T instead of overlapping it
+                a_pt = _xy(cue_segs[-1][0])
+                t_hit = self._segment_circle_hit(a_pt, impact, _xy(self.p3), (1.0 + scale) * self.ball_radius)
+                if t_hit is not None:
+                    centre = QtCore.QPointF(
+                        a_pt[0] + (impact[0] - a_pt[0]) * t_hit, a_pt[1] + (impact[1] - a_pt[1]) * t_hit
+                    )
+            self._circle(painter, centre, r_imp, r_imp)
+
+        # target ball travel line
+        black = QtGui.QColor(*SIZING["react_target_color"])
+        painter.setBrush(QtCore.Qt.NoBrush)
+        for s, e2 in tgt_segs:
+            painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 90), thick + 4, cap=QtCore.Qt.RoundCap))
+            painter.drawLine(s, e2)
+            painter.setPen(QtGui.QPen(black, thick + 1, cap=QtCore.Qt.RoundCap))
+            painter.drawLine(s, e2)
+            self._draw_flow(painter, s, e2, speed=70)
+        if pocket is not None:
+            self._ring(
+                painter,
+                pocket,
+                self.pocket_radius + 3 + 5 * self._pulse(),
+                color=self._rgba(int(120 + 130 * self._pulse())),
+                width=2,
+            )
+        return cue_segs, pocket is not None
+
+    def lock_cue_ball(self):
+        """Put C on the white ball (reads the screen once). Only works in React shot mode."""
+        if not self.flags["react_shot"]:
+            self.toast("Turn on React shot (E) first")
+            return
+        if not vision.available():
+            self.toast("Install opencv-python-headless + numpy for ball detection")
+            return
+        grabbed = self._grab_table_crop()
+        if grabbed is None:
+            self.toast("Could not read the screen")
+            return
+        rgb, dpr, (ox, oy) = grabbed
+        r_px = self.ball_radius * dpr
+        to_crop = lambda p: ((p.x() - ox) * dpr, (p.y() - oy) * dpr)  # noqa: E731
+        cl, ct, cr, cb = self._cushion_rect()
+        pad = r_px * 0.8
+        bounds = ((cl - ox) * dpr + pad, (ct - oy) * dpr + pad, (cr - ox) * dpr - pad, (cb - oy) * dpr - pad)
+        pockets = [(*to_crop(c), self.pocket_radius * dpr * 1.3) for c in self.pocket_centers()]
+        balls = vision.find_balls(
+            rgb, r_px, exclude=pockets, bounds=bounds, threshold=SIZING["auto_target_min_contrast"]
+        )
+        cue = vision.find_cue_ball(rgb, balls, r_px, exclude_xy=to_crop(self.p3))
+        if cue is None:
+            self.toast("Could not find the white ball, drag C onto it")
+            return
+        self.p1 = self._clamp_point_to_table(QtCore.QPointF(cue[0] / dpr + ox, cue[1] / dpr + oy))
+        self.toast("C locked on white ball")
+        self.update()
+
     # ------------- Geometry helpers -------------
     def _build_grips(self):
         r = lambda: self.table_rect  # noqa: E731
@@ -636,6 +888,7 @@ class Overlay(QtWidgets.QWidget):
     def _keep_points_inside(self):
         self.p1 = self._clamp_point_to_table(self.p1)
         self.p2 = self._clamp_point_to_table(self.p2)
+        self.p3 = self._clamp_point_to_table(self.p3)
         self.marker = self._clamp_point_to_table(self.marker)
 
     # ---- manual resize (any side / corner on its own)
@@ -740,10 +993,14 @@ class Overlay(QtWidgets.QWidget):
     def _pulse(self) -> float:
         return 0.5 + 0.5 * math.sin(self.t * 4.0) if self.flags["animate"] else 0.5
 
+    def _circle(self, painter, *args):
+        if not self.flags["hide_circles"]:
+            painter.drawEllipse(*args)
+
     def _ring(self, painter, c, radius, alpha=255, width=2, color=None):
         painter.setBrush(QtCore.Qt.NoBrush)
         painter.setPen(QtGui.QPen(color or QtGui.QColor(255, 255, 255, alpha), width))
-        painter.drawEllipse(c, radius, radius)
+        self._circle(painter, c, radius, radius)
 
     # ------------- Painting -------------
     def paintEvent(self, e: QtGui.QPaintEvent):
@@ -754,6 +1011,7 @@ class Overlay(QtWidgets.QWidget):
     def paint_scene(self, painter: QtGui.QPainter):
         thick = self.line_thickness
         pen_main = QtGui.QPen(self.color_universal, thick, cap=QtCore.Qt.RoundCap)
+        react = self.flags["react_shot"]
 
         # Table outline: playable rectangle with a round bump at every pocket
         cl, ct, cr, cb = self._cushion_rect()
@@ -773,23 +1031,27 @@ class Overlay(QtWidgets.QWidget):
                 self._draw_shadow_line(painter, self.marker, c)
             painter.setPen(pen_main)
             painter.setBrush(QtCore.Qt.NoBrush)
-            painter.drawEllipse(self.marker, self.pocket_radius, self.pocket_radius)
+            self._circle(painter, self.marker, self.pocket_radius, self.pocket_radius)
             for c in self.pocket_centers():
                 painter.drawLine(self.marker, c)
 
         end = self.p2
 
-        # Single aim line
-        if self.flags["single"]:
+        # Single aim line (hidden in React shot mode)
+        if self.flags["single"] and not react:
             self._draw_shadow_line(painter, self.p1, end)
             painter.setPen(pen_main)
             painter.drawLine(self.p1, end)
 
-        # Bank / double bank
+        # Bank / double bank (replaced by React shot when that mode is on)
         segments = []
         dx, dy = self.p2.x() - self.p1.x(), self.p2.y() - self.p1.y()
         snapped = False
-        if (self.flags["bank"] or self.flags["double_bank"]) and (dx or dy):
+        if react:
+            self._snap_active = False
+            self._snap_endpoint = None
+            segments, snapped = self._paint_react(painter, thick)
+        elif (self.flags["bank"] or self.flags["double_bank"]) and (dx or dy):
             length = math.hypot(dx, dy)
             vx, vy = dx / length, dy / length
             max_banks = 4 if self.flags["double_bank"] else 2
@@ -799,8 +1061,7 @@ class Overlay(QtWidgets.QWidget):
 
             if segments and self.flags["bank_snap"]:
                 # Stick to a pocket ONLY when the line really goes in: the sideways miss distance
-                # from the pocket centre must be small. (The old check only looked at how close
-                # the line END was, which made off-target shots lock onto the pocket.)
+                # from the pocket centre must be small.
                 s_last, e_last = segments[-1]
                 # the line end stops at the ball-centre rail, so it can sit a bit away from the pocket
                 reach = self.pocket_radius * 1.4 + self._bounce_gap() * 1.5
@@ -851,32 +1112,40 @@ class Overlay(QtWidgets.QWidget):
                     # rail impact marker
                     painter.setBrush(self._rgba(200))
                     painter.setPen(QtCore.Qt.NoPen)
-                    painter.drawEllipse(e2, 2.5, 2.5)
+                    self._circle(painter, e2, 2.5, 2.5)
         else:
             self._snap_active = False
             self._snap_endpoint = None
 
-        # Ghost ball + cut angle
+        # Ghost ball + cut angle (not used in React shot mode)
         info = None
-        if self.flags["ghost"]:
+        if self.flags["ghost"] and not react:
             info = self._paint_ghost(painter, segments, end)
 
         # Handles
         painter.setBrush(QtCore.Qt.NoBrush)
         painter.setPen(QtGui.QPen(QtCore.Qt.white, 2))
-        painter.drawEllipse(self.p1, self.circle_radius, self.circle_radius)
-        painter.drawEllipse(self.p2, self.circle_radius, self.circle_radius)
+        self._circle(painter, self.p1, self.circle_radius, self.circle_radius)
+        self._circle(painter, self.p2, self.circle_radius, self.circle_radius)
+        if react:
+            # third circle: sits on top of the target ball
+            painter.setPen(QtGui.QPen(QtCore.Qt.white, 2))
+            self._circle(painter, self.p3, self.circle_radius, self.circle_radius)
         if self.carrying is not None:
-            c = self.p1 if self.carrying == "p1" else self.p2
+            c = getattr(self, self.carrying)
             self._ring(painter, c, self.circle_radius + 4 + 4 * self._pulse(), color=self._rgba(210), width=2)
         # tiny labels so first-time users know which is which
-        painter.setPen(QtGui.QColor(255, 255, 255, 230))
+        painter.setPen(QtGui.QColor(255, 255, 255, 0 if self.flags["hide_circles"] else 230))
         small = QtGui.QFont(self.font())
         small.setPointSizeF(8.0)
         small.setBold(True)
         painter.setFont(small)
         painter.drawText(QtCore.QRectF(self.p1.x() - 12, self.p1.y() - 12, 24, 24), QtCore.Qt.AlignCenter, "C")
-        painter.drawText(QtCore.QRectF(self.p2.x() - 12, self.p2.y() - 12, 24, 24), QtCore.Qt.AlignCenter, "8")
+        painter.drawText(
+            QtCore.QRectF(self.p2.x() - 12, self.p2.y() - 12, 24, 24), QtCore.Qt.AlignCenter, "A" if react else "8"
+        )
+        if react:
+            painter.drawText(QtCore.QRectF(self.p3.x() - 12, self.p3.y() - 12, 24, 24), QtCore.Qt.AlignCenter, "T")
 
         # Grips
         if not self.locked:
@@ -923,7 +1192,7 @@ class Overlay(QtWidgets.QWidget):
         # ghost ball
         painter.setBrush(self._rgba(40))
         painter.setPen(QtGui.QPen(self._rgba(255), 1.8, QtCore.Qt.DotLine))
-        painter.drawEllipse(_pt(ghost), self.ball_radius, self.ball_radius)
+        self._circle(painter, _pt(ghost), self.ball_radius, self.ball_radius)
         # target pocket highlight
         self._ring(painter, _pt(pocket), self.pocket_radius + 4 + 3 * self._pulse(), color=self._rgba(190), width=2)
         # angle label near object ball
@@ -960,6 +1229,10 @@ class Overlay(QtWidgets.QWidget):
         painter.setFont(font)
         parts = ["🔒 Locked" if self.locked else "🔓 Unlocked"]
         parts.append("Auto size" if self.flags["auto_size"] else "Manual size")
+        if self.flags["react_shot"]:
+            parts.append("React shot")
+            if self.angle_t or self.angle_bank:
+                parts.append(f"T angle {self.angle_t:+.1f}° / bank {self.angle_bank:+.1f}°")
         if info:
             diff = geometry.difficulty(info["angle"], info["length"], self.table_rect.width())
             parts.append(f"Cut {info['angle']:.0f}° → pocket {info['pocket']}")
@@ -1046,6 +1319,9 @@ class Overlay(QtWidgets.QWidget):
             QtCore.Qt.Key_S: lambda: self.set_flag("bank_snap", not self.flags["bank_snap"], notify=True),
             QtCore.Qt.Key_M: lambda: self.set_flag("auto_size", not self.flags["auto_size"], notify=True),
             QtCore.Qt.Key_B: lambda: self.set_flag("ball_detect", not self.flags["ball_detect"], notify=True),
+            QtCore.Qt.Key_E: lambda: self.set_flag("react_shot", not self.flags["react_shot"], notify=True),
+            QtCore.Qt.Key_W: self.lock_cue_ball,
+            QtCore.Qt.Key_Y: lambda: self.set_flag("hide_circles", not self.flags["hide_circles"], notify=True),
         }
         if k in simple and not ctrl:
             simple[k]()
@@ -1089,14 +1365,29 @@ class Overlay(QtWidgets.QWidget):
                 return
             self._pending_rail = None
             target = self.pocket_centers()[idx]
-            if self.last_target == "p1":
-                self.p1 = QtCore.QPointF(target)
-            else:
-                self.p2 = QtCore.QPointF(target)
+            setattr(self, self.last_target, QtCore.QPointF(target))
             self.update()
             return
         if k == QtCore.Qt.Key_7:
             self.bank_to_pocket("right", 0)
+            return
+        if k in (QtCore.Qt.Key_Comma, QtCore.Qt.Key_Period, QtCore.Qt.Key_Less, QtCore.Qt.Key_Greater):
+            step = 0.0010 if e.modifiers() & QtCore.Qt.ShiftModifier else 0.0002
+            grow = k in (QtCore.Qt.Key_Period, QtCore.Qt.Key_Greater)
+            self.ball_ratio = min(0.04, max(0.005, self.ball_ratio + (step if grow else -step)))
+            self.toast(f"Ball radius: {self.ball_radius:.1f}px (ratio {self.ball_ratio:.4f})")
+            self.update()
+            return
+        if k == QtCore.Qt.Key_0:
+            self.set_angle("angle_t", 0.0)
+            self.set_angle("angle_bank", 0.0)
+            self.toast("T ball angles reset to 0")
+            return
+        if k in (QtCore.Qt.Key_Left, QtCore.Qt.Key_Right, QtCore.Qt.Key_Up, QtCore.Qt.Key_Down):
+            step = 2.0 if e.modifiers() & QtCore.Qt.ShiftModifier else 0.5
+            attr = "angle_t" if k in (QtCore.Qt.Key_Left, QtCore.Qt.Key_Right) else "angle_bank"
+            sign = 1 if k in (QtCore.Qt.Key_Right, QtCore.Qt.Key_Up) else -1
+            self.set_angle(attr, getattr(self, attr) + sign * step, notify=True)
             return
         if k in (QtCore.Qt.Key_BracketLeft, QtCore.Qt.Key_BracketRight):
             step = 2.0 if e.modifiers() & QtCore.Qt.ShiftModifier else 0.5
@@ -1239,6 +1530,9 @@ class Overlay(QtWidgets.QWidget):
 
     def adjust_aim_line(self):
         """Key U: keep C where it is, re-read the game's ball-path line and re-point 8 along it."""
+        if self.flags["react_shot"] and vision.available():
+            self._react_follow_game_line()
+            return
         import os
 
         if not vision.available():
@@ -1295,11 +1589,38 @@ class Overlay(QtWidgets.QWidget):
         self.toast("8 circle re-aimed (C unchanged)")
         self.update()
 
+    def _react_follow_game_line(self):
+        """Key U in React shot: lay the C -> A line on top of the game's guide line."""
+        grabbed = self._grab_table_crop()
+        if grabbed is None:
+            self.toast("Could not read the screen")
+            return
+        rgb, dpr, (ox, oy) = grabbed
+        r_px = self.ball_radius * dpr
+        start = ((self.p1.x() - ox) * dpr, (self.p1.y() - oy) * dpr)
+        ball = vision.find_ball(rgb, start, r_px)
+        found = vision.detect_game_line(rgb, ball[:2] if ball else start, r_px)
+        if found is None:
+            self.toast("No game line found. Press W to put C on the white ball")
+            return
+        (sx, sy), (ux, uy) = found
+        self.p1 = self._clamp_point_to_table(QtCore.QPointF(sx / dpr + ox, sy / dpr + oy))
+        cl, ct, cr, cb = self._cushion_rect()
+        d = 12 * self.ball_radius
+        while d >= 2:
+            a = QtCore.QPointF(self.p1.x() + ux * d, self.p1.y() + uy * d)
+            if cl <= a.x() <= cr and ct <= a.y() <= cb:
+                self.p2 = a
+                self.last_target = "p2"
+                self.toast("Line matched to the game line")
+                break
+            d *= 0.9
+        self.update()
+
     def _drop_carried(self, pos: QtCore.QPointF):
         name = self.carrying
         self.carrying = None
-        want = self.flags["ball_detect"] and (self.flags["bank"] or self.flags["double_bank"])
-        if want:
+        if self.flags["ball_detect"]:
             centre = self._detect_ball_centre(pos)
             if centre is not None:
                 self._place(name, centre, snap=False)
@@ -1314,10 +1635,7 @@ class Overlay(QtWidgets.QWidget):
         pt = self._clamp_point_to_table(pt)
         if snap:
             pt = self._maybe_snap(pt)
-        if which == "p1":
-            self.p1 = pt
-        else:
-            self.p2 = pt
+        setattr(self, which, pt)
 
     def mousePressEvent(self, e: QtGui.QMouseEvent):
         pos = self._event_pos(e)
@@ -1328,7 +1646,8 @@ class Overlay(QtWidgets.QWidget):
             return
 
         if left:
-            for name in ("p1", "p2"):
+            names = ("p1", "p2", "p3") if self.flags["react_shot"] else ("p1", "p2")
+            for name in names:
                 if dist(pos, getattr(self, name)) <= self.handle_radius:
                     self.carrying = name
                     self.last_target = name
@@ -1390,13 +1709,20 @@ class Overlay(QtWidgets.QWidget):
                 self.table_rect = moved
                 self.p1 += dp
                 self.p2 += dp
+                self.p3 += dp
                 self.marker += dp
                 self.update()
                 return
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e: QtGui.QMouseEvent):
+        was_marker = self.dragging_handle == "marker"
         self.dragging_handle = None
+        if was_marker and self.flags["ball_detect"]:
+            centre = self._detect_ball_centre(self.marker)
+            if centre is not None:
+                self._place("marker", centre, snap=False)
+                self.update()
         super().mouseReleaseEvent(e)
 
     # ------------- Persist -------------
@@ -1406,10 +1732,13 @@ class Overlay(QtWidgets.QWidget):
             "table_rect": [r.left(), r.top(), r.width(), r.height()],
             "p1": [self.p1.x(), self.p1.y()],
             "p2": [self.p2.x(), self.p2.y()],
+            "p3": [self.p3.x(), self.p3.y()],
             "marker": [self.marker.x(), self.marker.y()],
             "last_target": self.last_target,
             "toggles": dict(self.flags),
             "visuals": {"thickness": self.line_thickness, "opacity": self.window_opacity},
+            "angles": {"t": self.angle_t, "bank": self.angle_bank},
+            "ball_ratio": self.ball_ratio,
             "color": [
                 self.color_universal.red(),
                 self.color_universal.green(),
@@ -1430,13 +1759,17 @@ class Overlay(QtWidgets.QWidget):
             return
         if "table_rect" in cfg:
             self.table_rect = QtCore.QRectF(*cfg["table_rect"])
-        for name in ("p1", "p2", "marker"):
+        for name in ("p1", "p2", "p3", "marker"):
             if name in cfg:
                 setattr(self, name, QtCore.QPointF(*cfg[name]))
         self.last_target = cfg.get("last_target", self.last_target)
         for k, v in cfg.get("toggles", {}).items():
             if k in self.flags:  # ignore removed flags from older config files
                 self.flags[k] = v
+        self.ball_ratio = float(cfg.get("ball_ratio", self.ball_ratio))
+        ang = cfg.get("angles", {})
+        self.angle_t = float(ang.get("t", self.angle_t))
+        self.angle_bank = float(ang.get("bank", self.angle_bank))
         vis = cfg.get("visuals", {})
         self.line_thickness = vis.get("thickness", self.line_thickness)
         self.window_opacity = vis.get("opacity", self.window_opacity)

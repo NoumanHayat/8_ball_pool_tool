@@ -1,9 +1,10 @@
 """Optional ball finder for Pool Aim.
 
-Used only when you click to drop a circle with "Auto-centre on ball" switched on, or when
-you press P (auto-target). It looks at one small screenshot, finds the ball(s) there, and
-returns the centre. Nothing is saved, sent anywhere, or kept afterwards
-(except a debug picture if you set the environment variable POOL_AIM_DEBUG=1).
+Used only when you click to drop a circle with "Auto-centre on ball" switched on, when
+you press P (auto-target), or when you use React shot (E / W / U). It looks at one small
+screenshot, finds the ball(s) there, and returns the centre. Nothing is saved, sent
+anywhere, or kept afterwards (except a debug picture if you set the environment variable
+POOL_AIM_DEBUG=1).
 
 Needs:  pip install opencv-python-headless numpy
 """
@@ -95,7 +96,7 @@ def _by_colour(rgb, click, r_px):
 
 
 # ---------------------------------------------------------------------------
-#  All balls on the table (used by P / auto-target)
+#  All balls on the table (used by P / auto-target and React shot)
 # ---------------------------------------------------------------------------
 def _ellipse(k):
     k = max(1, int(k))
@@ -164,11 +165,16 @@ def find_balls(rgb, r_px, exclude=(), bounds=None, threshold=38.0):
     return kept
 
 
-def detect_aim_direction(rgb, start, r_px, max_start_distance=None, balls=None):
+def detect_aim_direction(rgb, start, r_px, max_start_distance=None, balls=None, ignore_balls=False):
     """Detect the game's bright, low-saturation aiming line near the cue-ball centre.
 
     Returns a unit direction (ux, uy), oriented away from `start`, or None.
     The overlay's own line must be hidden during capture so this detects the game guide.
+
+    ignore_balls=False (bank shot / auto-target): lines that run into another ball are
+        dropped, because they are the line ARRIVING at a target ball.
+    ignore_balls=True (React shot): keep them. There the line leaving the cue ball is
+        exactly what we want, whether it runs straight into a ball or off a rail first.
     """
     h, w = rgb.shape[:2]
     if h < 2 or w < 2:
@@ -216,27 +222,31 @@ def detect_aim_direction(rgb, start, r_px, max_start_distance=None, balls=None):
 
     if not candidates:
         return None
-    # The game draws TWO white lines around the target ball: a long one ARRIVING from the
-    # cue ball and a short one LEAVING the ball. The arriving line, followed in the direction
-    # we picked, runs back into the cue ball (and the cue stick's studs). The outgoing line
-    # runs into empty felt. So drop any candidate that has another ball sitting along it.
-    others = list(balls) if balls else []
-    if others:
-        nearest_b = min(others, key=lambda b: math.hypot(b[0] - sx, b[1] - sy))
-        if math.hypot(nearest_b[0] - sx, nearest_b[1] - sy) <= r_px * 2.5:
-            others.remove(nearest_b)
 
-    def runs_into_ball(ux, uy, far):
-        for bx, by, _s in others:
-            along = (bx - sx) * ux + (by - sy) * uy
-            side = abs((bx - sx) * uy - (by - sy) * ux)
-            if r_px * 1.5 < along <= far + r_px * 2 and side <= r_px * 1.2:
-                return True
-        return False
+    if ignore_balls:
+        clean = candidates
+    else:
+        # The game draws TWO white lines around the target ball: a long one ARRIVING from the
+        # cue ball and a short one LEAVING the ball. The arriving line, followed in the direction
+        # we picked, runs back into the cue ball (and the cue stick's studs). The outgoing line
+        # runs into empty felt. So drop any candidate that has another ball sitting along it.
+        others = list(balls) if balls else []
+        if others:
+            nearest_b = min(others, key=lambda b: math.hypot(b[0] - sx, b[1] - sy))
+            if math.hypot(nearest_b[0] - sx, nearest_b[1] - sy) <= r_px * 2.5:
+                others.remove(nearest_b)
 
-    clean = [c for c in candidates if not runs_into_ball(c[1], c[2], c[4])]
-    if not clean:
-        return None  # only the arriving line was seen; better to say so than aim backwards
+        def runs_into_ball(ux, uy, far):
+            for bx, by, _s in others:
+                along = (bx - sx) * ux + (by - sy) * uy
+                side = abs((bx - sx) * uy - (by - sy) * ux)
+                if r_px * 1.5 < along <= far + r_px * 2 and side <= r_px * 1.2:
+                    return True
+            return False
+
+        clean = [c for c in candidates if not runs_into_ball(c[1], c[2], c[4])]
+        if not clean:
+            return None  # only the arriving line was seen; better to say so than aim backwards
     close = [c for c in clean if c[3] <= r_px * 1.6]
     pool = close if close else clean
     _, ux, uy, _, _ = max(pool, key=lambda v: v[0])
@@ -373,6 +383,8 @@ def first_ball_on_line(balls, start, direction, r_px, corridor=None):
         if best is None or along < best[0]:
             best = (along, b)
     return best[1] if best else None
+
+
 def nearest_ball(balls, point, max_dist):
     """Return the ball closest to `point` if it is within `max_dist`, else None."""
     best = None
@@ -381,6 +393,8 @@ def nearest_ball(balls, point, max_dist):
         if d <= max_dist and (best is None or d < best[0]):
             best = (d, b)
     return best[1] if best else None
+
+
 def debug_dump(rgb, balls, start=None, direction=None, r_px=10.0):
     """Save a picture of what was seen to <temp>/pool_aim_debug.png and return the path."""
     img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR).copy()
@@ -393,3 +407,73 @@ def debug_dump(rgb, balls, start=None, direction=None, r_px=10.0):
     path = os.path.join(tempfile.gettempdir(), "pool_aim_debug.png")
     cv2.imwrite(path, img)
     return path
+
+
+def detect_game_line(rgb, cue_xy, r_px):
+    """Follow the game's thin white guide from the cue ball.
+
+    Returns ((x, y), (ux, uy)): a start point lying on the line and its direction, or None.
+    """
+    h, w = rgb.shape[:2]
+    top = cv2.morphologyEx(rgb.min(axis=2), cv2.MORPH_TOPHAT, _ellipse(int(r_px * 0.6) | 1))
+    # the game's guide is pure white; the cue stick is brown / black with a few bright studs
+    thin = ((top > 30) & (rgb.min(axis=2) >= 200)).astype(np.uint8)
+    mask = cv2.dilate(thin, _ellipse(3))
+    c = np.array(cue_xy, np.float64)
+
+    def sample(img, x, y):
+        xi, yi = np.rint(x).astype(int), np.rint(y).astype(int)
+        ok = (xi >= 0) & (yi >= 0) & (xi < w) & (yi < h)
+        return np.where(ok, img[np.clip(yi, 0, h - 1), np.clip(xi, 0, w - 1)], 0)
+
+    ang = np.radians(np.arange(0, 360, 0.25))
+    s = np.arange(r_px * 1.5, math.hypot(w, h), 1.0)
+    hit = sample(mask, c[0] + np.cos(ang)[:, None] * s, c[1] + np.sin(ang)[:, None] * s) > 0
+    last = np.full(len(ang), s[0])
+    alive = np.ones(len(ang), bool)
+    for j, d in enumerate(s):
+        last[alive & hit[:, j]] = d
+        alive &= (d - last) <= r_px * 0.8
+
+    picks = []
+    for i in np.argsort(-last):
+        if last[i] < r_px * 3 or len(picks) == 6:
+            break
+        if all(abs(math.remainder(ang[i] - ang[k], math.tau)) > 0.06 for k in picks):
+            picks.append(i)
+    if not picks:
+        return None
+
+    # the guide ends in a small ring; the cue stick does not
+    t = np.linspace(0, math.tau, 36, endpoint=False)
+
+    def has_ring(i):
+        u = np.array([math.cos(ang[i]), math.sin(ang[i])])
+        for k in np.linspace(-2.0, 1.4, 18):
+            x, y = c + u * (last[i] + k * r_px)
+            for f in (0.75, 0.85, 0.95, 1.05):
+                if (sample(mask, x + np.cos(t) * r_px * f, y + np.sin(t) * r_px * f) > 0).mean() > 0.6:
+                    return True
+        return False
+
+    best = next((i for i in picks if has_ring(i)), picks[0])
+
+    # fine fit: find the middle of the line all along its length
+    u = np.array([math.cos(ang[best]), math.sin(ang[best])])
+    n = np.array([-u[1], u[0]])
+    along = np.arange(r_px * 1.5, last[best], 2.0)
+    off = np.arange(-r_px * 0.5, r_px * 0.5 + 0.5, 0.5)
+    pts = c + u * along[:, None, None] + n * off[None, :, None]
+    val = sample(thin, pts[..., 0], pts[..., 1]).astype(float)
+    total = val.sum(axis=1)
+    good = total > 0
+    if good.sum() < 10:
+        return (float(c[0]), float(c[1])), (float(u[0]), float(u[1]))
+    xs, ys = along[good], (val[good] * off).sum(axis=1) / total[good]
+    b, a = np.polyfit(xs, ys, 1)
+    keep = np.abs(ys - (a + b * xs)) < 2.0
+    if keep.sum() >= 10:
+        b, a = np.polyfit(xs[keep], ys[keep], 1)
+    start = c + n * a
+    d = (u + n * b) / math.hypot(1.0, b)
+    return (float(start[0]), float(start[1])), (float(d[0]), float(d[1]))
