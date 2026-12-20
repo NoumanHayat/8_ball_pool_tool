@@ -7,13 +7,18 @@ anywhere, or kept afterwards (except a debug picture if you set the environment 
 POOL_AIM_DEBUG=1).
 
 Needs:  pip install opencv-python-headless numpy
+Optional (much better ball finding): pip install ultralytics   and put your trained best.pt in
+        pool_aim/models/best.pt   (or set POOL_AIM_MODEL=/path/to/best.pt)
 """
 
 from __future__ import annotations
 
+import importlib.util
 import math
 import os
 import tempfile
+from pathlib import Path
+from typing import NamedTuple
 
 try:
     import cv2
@@ -165,6 +170,275 @@ def find_balls(rgb, r_px, exclude=(), bounds=None, threshold=38.0):
     return kept
 
 
+# ---------------------------------------------------------------------------
+#  AI ball finder (YOLOv8 model trained on 8 Ball Pool screenshots)
+# ---------------------------------------------------------------------------
+# Class names exactly as they are in the trained model (compared lower-case).
+BALL_CLASSES = {"black ball", "solid ball", "stripe ball", "cue ball", "target ball"}
+
+_MODEL = None
+_MODEL_PATH = None
+_MODEL_BROKEN = False
+_DEVICE = None
+
+
+class Detection(NamedTuple):
+    name: str  # lower-case class name
+    cx: float
+    cy: float
+    w: float
+    h: float
+    conf: float
+
+
+class Scene(NamedTuple):
+    balls: list  # [(cx, cy, strength)] every ball found, same format as find_balls()
+    cue: tuple | None  # (cx, cy, strength) the white ball
+    target: tuple | None  # (cx, cy, strength) the ball the game marks as the target
+    source: str  # "ai" or "classic"
+    target_lines: tuple = ()  # [(cx, cy, w, h)] boxes of the game's "Target line", most confident first
+
+
+def model_path():
+    """Where best.pt is, or None. POOL_AIM_MODEL wins, then pool_aim/models, pool_aim/, the working folder."""
+    here = Path(__file__).resolve().parent
+    cands = []
+    env = os.environ.get("POOL_AIM_MODEL")
+    if env:
+        cands.append(Path(env).expanduser())
+    cands += [here / "models" / "best.pt", here / "best.pt", Path.cwd() / "models" / "best.pt", Path.cwd() / "best.pt"]
+    for c in cands:
+        if c.is_file():
+            return str(c)
+    return None
+
+
+def yolo_available() -> bool:
+    """True when opencv, ultralytics and a best.pt are all present (and the model did not fail to load)."""
+    return (
+        cv2 is not None
+        and not _MODEL_BROKEN
+        and importlib.util.find_spec("ultralytics") is not None
+        and model_path() is not None
+    )
+
+
+def model_loaded() -> bool:
+    return _MODEL is not None
+
+
+def _pick_device():
+    try:
+        import torch
+
+        if torch.backends.mps.is_available():
+            return "mps"  # Apple GPU
+        if torch.cuda.is_available():
+            return 0
+    except Exception:  # noqa: BLE001  any torch problem just means "use the CPU"
+        pass
+    return "cpu"
+
+
+def _load_model():
+    """Load best.pt once (about a second); returns the model or None."""
+    global _MODEL, _MODEL_PATH, _MODEL_BROKEN, _DEVICE
+    path = model_path()
+    if path is None or _MODEL_BROKEN:
+        return None
+    if _MODEL is not None and _MODEL_PATH == path:
+        return _MODEL
+    try:
+        from ultralytics import YOLO
+
+        _MODEL = YOLO(path)
+        _MODEL_PATH = path
+        _DEVICE = _pick_device()
+    except Exception:  # noqa: BLE001
+        _MODEL, _MODEL_BROKEN = None, True
+        return None
+    return _MODEL
+
+
+def detect_objects(rgb, conf=0.35, imgsz=960):
+    """Run the model on an RGB array. Returns a list of Detection (centre + size in pixels of `rgb`)."""
+    global _DEVICE
+    model = _load_model()
+    if model is None:
+        return []
+    bgr = np.ascontiguousarray(rgb[:, :, ::-1])  # ultralytics treats numpy images as BGR (OpenCV style)
+    res = None
+    for dev in (_DEVICE, "cpu"):
+        try:
+            res = model.predict(bgr, conf=conf, imgsz=imgsz, device=dev, verbose=False)[0]
+            _DEVICE = dev
+            break
+        except Exception:  # noqa: BLE001  e.g. an MPS operator is missing: retry once on the CPU
+            if dev == "cpu":
+                return []
+    if res is None or res.boxes is None:
+        return []
+    names = res.names
+    out = []
+    for box in res.boxes:
+        x1, y1, x2, y2 = (float(v) for v in box.xyxy[0].tolist())
+        name = str(names[int(box.cls[0])]).lower()
+        out.append(Detection(name, (x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1, float(box.conf[0])))
+    return out
+
+
+def scene_from_detections(dets, r_px, exclude=(), bounds=None):
+    """Turn raw detections into a Scene (pure function, no model needed).
+
+    * keeps only ball classes of a believable size, inside `bounds`, not sitting in a pocket
+    * the "Target ball" detection is the same physical ball as whichever colour box overlaps it,
+      so the overlapping box is dropped and the target wins
+    * the cue ball is the most confident "cue ball" detection
+    """
+    keep = []
+    for d in dets:
+        if d.name not in BALL_CLASSES:
+            continue
+        if not (r_px * 1.0 <= max(d.w, d.h) <= r_px * 4.4):  # a ball is ~2 radii wide
+            continue
+        if bounds is not None:
+            l, t, r, b = bounds
+            if not (l <= d.cx <= r and t <= d.cy <= b):
+                continue
+        if any(math.hypot(d.cx - ex, d.cy - ey) <= er for ex, ey, er in exclude):
+            continue
+        keep.append(d)
+
+    targets = sorted((d for d in keep if d.name == "target ball"), key=lambda d: -d.conf)
+    target = targets[0] if targets else None
+    if target is not None:
+        keep = [
+            d
+            for d in keep
+            if d is target or d.name == "target ball" or math.hypot(d.cx - target.cx, d.cy - target.cy) > r_px
+        ]
+
+    # one ball = one detection: merge overlaps, keep the most confident (target ball always survives)
+    keep.sort(key=lambda d: (d is not target, -d.conf))
+    kept = []
+    for d in keep:
+        if all(math.hypot(d.cx - k.cx, d.cy - k.cy) > r_px for k in kept):
+            kept.append(d)
+
+    def tup(d):
+        return (d.cx, d.cy, max(d.w, d.h) / 2.0)
+
+    cues = sorted((d for d in kept if d.name == "cue ball"), key=lambda d: -d.conf)
+    lines = sorted((d for d in dets if d.name == "target line"), key=lambda d: -d.conf)
+    return Scene(
+        balls=[tup(d) for d in kept],
+        cue=tup(cues[0]) if cues else None,
+        target=tup(target) if target is not None and target in kept else None,
+        source="ai",
+        target_lines=tuple((d.cx, d.cy, d.w, d.h) for d in lines),
+    )
+
+
+def locate_scene(rgb, r_px, exclude=(), bounds=None, threshold=38.0, use_ai=True, conf=0.35, imgsz=960):
+    """Find the balls, the cue ball and the target ball in one go.
+
+    Uses the AI model when it is available and finds something; otherwise falls back to the colour-based
+    finder (find_balls + find_cue_ball), so the overlay keeps working without best.pt.
+    """
+    if use_ai and yolo_available():
+        scene = scene_from_detections(detect_objects(rgb, conf=conf, imgsz=imgsz), r_px, exclude, bounds)
+        if scene.balls:
+            if os.environ.get("POOL_AIM_DEBUG"):
+                debug_dump_ai(rgb, scene)
+            return scene
+    balls = find_balls(rgb, r_px, exclude=exclude, bounds=bounds, threshold=threshold)
+    return Scene(balls=balls, cue=find_cue_ball(rgb, balls, r_px), target=None, source="classic")
+
+
+def target_line_direction(rgb, line_box, target_xy, cue_xy, r_px):
+    """Direction the target ball will travel, read from the game's "Target line" (the line crossing the ball).
+
+    line_box   (cx, cy, w, h) box the AI drew around the Target line
+    target_xy  centre of the target ball
+    cue_xy     centre of the cue ball (the line is oriented AWAY from it), or None when there is no
+               usable cue ball (for example C is already sitting on the target ball)
+
+    The AI box only says where the line is. The exact angle comes from the white pixels inside the box: the
+    box diagonal that holds more white pixels is the line's axis, and a robust line fit on those pixels gives the
+    precise direction. Returns a unit vector (ux, uy) in crop pixels, or None when the box does not hold a line
+    that passes through the target ball.
+    """
+    cx, cy, w, h = (float(v) for v in line_box)
+    H, W = rgb.shape[:2]
+    pad = r_px
+    x0, x1 = max(0, int(cx - w / 2 - pad)), min(W, int(cx + w / 2 + pad) + 1)
+    y0, y1 = max(0, int(cy - h / 2 - pad)), min(H, int(cy + h / 2 + pad) + 1)
+    if x1 - x0 < 3 or y1 - y0 < 3:
+        return None
+    roi = rgb[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_RGB2HSV)
+    gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY)
+    ys, xs = np.nonzero((gray >= 175) & (hsv[:, :, 1] <= 105))
+    if len(xs) < 8:
+        return None
+    pts = np.column_stack([xs + x0, ys + y0]).astype(np.float32)
+
+    best = None
+    band = max(2.0, r_px * 0.5)
+    for sx in (1.0, -1.0):  # the two diagonals of the box
+        n = math.hypot(w * sx, h)
+        if n < 1e-6:
+            return None
+        ux, uy = w * sx / n, h / n
+        side = np.abs((pts[:, 0] - cx) * uy - (pts[:, 1] - cy) * ux)
+        near = side <= band
+        if best is None or int(near.sum()) > best[0]:
+            best = (int(near.sum()), near)
+    near_pts = pts[best[1]]
+    if len(near_pts) < 8:
+        return None
+    vx, vy, px, py = (float(v) for v in cv2.fitLine(near_pts, cv2.DIST_HUBER, 0, 0.01, 0.01).ravel())
+
+    tx, ty = float(target_xy[0]), float(target_xy[1])
+    # the real Target line goes through the ball CENTRE; the arriving cue line misses it by 2r*sin(cut)
+    if abs((tx - px) * vy - (ty - py) * vx) > r_px * 0.5:
+        return None
+    extent = near_pts @ np.array([vx, vy], np.float32)
+    if float(extent.max() - extent.min()) < r_px * 1.5:
+        return None  # too short to trust
+
+    cue_ok = (
+        cue_xy is not None
+        and math.hypot(tx - float(cue_xy[0]), ty - float(cue_xy[1])) > r_px * 2.5
+    )
+    if cue_ok:
+        # point away from the cue ball
+        if vx * (tx - float(cue_xy[0])) + vy * (ty - float(cue_xy[1])) < 0:
+            vx, vy = -vx, -vy
+    else:
+        # no usable cue ball (C is already on the target): the ball travels toward the LONG side
+        # of the line (the stub); the short side is just the ring where the cue ball touches
+        rel = (near_pts - np.array([tx, ty], np.float32)) @ np.array([vx, vy], np.float32)
+        if float(rel.max()) < float(-rel.min()):
+            vx, vy = -vx, -vy
+    return (vx, vy)
+
+
+def debug_dump_ai(rgb, scene):
+    """Save what the AI saw to <temp>/pool_aim_debug_ai.png (target = green, cue = white, others = red)."""
+    img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR).copy()
+    for x, y, r in scene.balls:
+        colour = (0, 0, 255)
+        if scene.cue is not None and (x, y) == scene.cue[:2]:
+            colour = (255, 255, 255)
+        if scene.target is not None and (x, y) == scene.target[:2]:
+            colour = (0, 255, 0)
+        cv2.circle(img, (int(x), int(y)), int(max(r, 4)), colour, 2)
+    path = os.path.join(tempfile.gettempdir(), "pool_aim_debug_ai.png")
+    cv2.imwrite(path, img)
+    return path
+
+
 def detect_aim_direction(rgb, start, r_px, max_start_distance=None, balls=None, ignore_balls=False):
     """Detect the game's bright, low-saturation aiming line near the cue-ball centre.
 
@@ -253,7 +527,7 @@ def detect_aim_direction(rgb, start, r_px, max_start_distance=None, balls=None, 
     return (float(ux), float(uy))
 
 
-def detect_target_and_path(rgb, cue_xy, r_px, balls):
+def detect_target_and_path(rgb, cue_xy, r_px, balls, target_hint=None):
     """Find the ball the game's guide hits, and the direction that ball will travel.
 
     The game draws a long line from the cue ball to the target ball (plus a small ring),
@@ -261,9 +535,13 @@ def detect_target_and_path(rgb, cue_xy, r_px, balls):
     This looks for that short line: a white segment with one end on a ball (not the cue ball)
     that points away from the cue ball.
 
+    `target_hint` (cx, cy, ...) is the ball the AI marked as the target; when given, only that ball is considered.
+
     Returns ((ball_cx, ball_cy), (ux, uy)) in crop pixels, or None.
     """
     h, w = rgb.shape[:2]
+    if target_hint is not None:
+        balls = [tuple(target_hint[:2]) + (r_px,)]
     if h < 2 or w < 2 or not balls:
         return None
 

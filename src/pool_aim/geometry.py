@@ -1,3 +1,4 @@
+
 """Pure geometry helpers (no Qt) so the maths can be unit-tested."""
 
 from __future__ import annotations
@@ -136,3 +137,75 @@ def difficulty(angle: float, length: float, table_width: float) -> str:
     if score < 0.7:
         return "Hard"
     return "Very hard"
+
+# ---------------------------------------------------------------------------
+#  Pocket entry tests (used by the red ball-width path + pocket glow)
+# ---------------------------------------------------------------------------
+def pocket_inward(idx: int, rect: Rect) -> Point:
+    """Unit vector at pocket ``idx`` pointing INTO the table.
+
+    Corner pockets are cut at 45 degrees (whatever the table's shape), side pockets open straight across.
+    ``rect`` is kept in the signature so every pocket helper takes the same arguments.
+    """
+    del rect
+    h = math.sqrt(0.5)
+    return {
+        0: (h, h),
+        1: (0.0, 1.0),
+        2: (-h, h),
+        3: (h, -h),
+        4: (0.0, -1.0),
+        5: (-h, -h),
+    }[idx]
+
+
+def entry_angle(direction: Point, idx: int, rect: Rect) -> float:
+    """Degrees between a travel direction and the straight-in direction of pocket ``idx`` (0 = dead centre)."""
+    ix, iy = pocket_inward(idx, rect)
+    return angle_between(direction, (-ix, -iy))
+
+
+def pocket_on_line(
+    a: Point,
+    b: Point,
+    rect: Rect,
+    tol: float,
+    max_entry_deg: float = 62.0,
+    max_end_dist: float | None = None,
+) -> int | None:
+    """Index of the pocket a ball enters when it travels from ``a`` towards ``b`` (and beyond), else ``None``.
+
+    The line must pass within ``tol`` pixels of the pocket centre, the pocket must be ahead of ``a``, and the ball
+    must arrive from a direction the pocket can actually take (``max_entry_deg`` off straight-in), otherwise it
+    would hit the jaw. If ``max_end_dist`` is given, the end of the segment ``b`` must also lie within that distance
+    of the pocket (used for segments that stop at a rail instead of at the pocket).
+    """
+    ux, uy = unit(a, b)
+    if ux == 0.0 and uy == 0.0:
+        return None
+    best: tuple[float, int] | None = None
+    for i, pk in enumerate(pocket_centers(rect)):
+        wx, wy = pk[0] - a[0], pk[1] - a[1]
+        along = wx * ux + wy * uy
+        if along <= 0:
+            continue
+        if abs(wx * uy - wy * ux) > tol:
+            continue
+        if max_end_dist is not None and dist(b, pk) > max_end_dist:
+            continue
+        if entry_angle((ux, uy), i, rect) > max_entry_deg:
+            continue
+        if best is None or along < best[0]:
+            best = (along, i)
+    return best[1] if best else None
+
+
+def makeable_pockets(origin: Point, rect: Rect, min_dist: float, max_entry_deg: float = 62.0) -> list[int]:
+    """Pockets a ball at ``origin`` could drop into with a straight shot (it arrives at a takeable angle)."""
+    out = []
+    for i, pk in enumerate(pocket_centers(rect)):
+        if dist(origin, pk) <= min_dist:
+            continue
+        if entry_angle(unit(origin, pk), i, rect) <= max_entry_deg:
+            out.append(i)
+    return out

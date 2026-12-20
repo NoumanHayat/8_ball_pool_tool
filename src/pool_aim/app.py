@@ -29,10 +29,11 @@ SIZING = {
     "default_table": (34, 171, 1133, 569),
     "min_width": 120,
     "min_height": 80,
-    # Pockets
-    "pocket_radius": 14.0,
+    # Pockets (bigger = drawn bigger + more forgiving tolerances)
+    "pocket_radius": 20.0,
     # Distance from the outer box to the cushion (inner playable edge). Pocket centres sit
-    # on the cushion rectangle, so with inset == pocket_radius the outer box wraps every pocket.
+    # on the cushion rectangle. Kept at 14 so the cushion rectangle and bank maths do not change
+    # when the pockets grow; set it equal to pocket_radius if you want the outer box to wrap the pockets.
     "cushion_inset": 14.0,
     # Ball radius as a fraction of the outer table width.
     # Measured from your screenshots: the old 0.0125 made the overlay ball ~15% smaller than the game ball.
@@ -63,6 +64,17 @@ SIZING = {
     "react_target_banks": 2,  # max rail hits for the target-ball line
     "react_pocket_tol": 1.0,  # target line "goes in" if it misses pocket centre by < radius * this
     "react_target_color": (0, 0, 0),
+    # Pocket glow (shown with the red ball-width path, key T): the glow lights up when the path really
+    # drops into a pocket. The line must pass within (pocket_radius * pocket_glow_tol) of the pocket centre
+    # and arrive at no more than pocket_entry_max_deg off straight-in (more than that hits the pocket jaw).
+    "pocket_glow_tol": 0.9,
+    "pocket_entry_max_deg": 62.0,
+    "pocket_glow_color": (76, 217, 100),
+    "pocket_glow_scale": 2.6,  # glow radius = pocket_radius * this
+    # AI ball finder (vision.py + your trained best.pt). conf = how sure the model must be (0-1),
+    # imgsz = the size the screenshot is shrunk to before the model looks at it (bigger = finds small balls, slower).
+    "yolo_conf": 0.35,
+    "yolo_imgsz": 960,
     # Dotted circle at T (the cue ball at the moment it touches T). 1.0 = real ball size.
     # Bigger values draw a larger circle that is slid back along the cue line so it still just
     # touches the T ball. Only the drawing changes: the shot maths always uses the real contact point.
@@ -92,7 +104,8 @@ DEFAULT_FLAGS = {
     "bank_snap": False,
     "auto_size": False,
     "ball_detect": True,
-    "react_shot": True,
+    "yolo_detect": True,
+    "react_shot": False,
     "hide_circles": False,
 }
 FLAG_LABELS = [
@@ -100,7 +113,7 @@ FLAG_LABELS = [
     ("single", "Single aim line"),
     ("bank", "Bank shot"),
     ("double_bank", "Double bank shot"),
-    ("three_line", "Red ball-width path (bank / double bank)"),
+    ("three_line", "Red ball-width path + pocket glow (all lines)"),
     ("ghost", "Ghost ball + cut angle"),
     ("hud", "Shot info HUD"),
     ("animate", "Animations"),
@@ -108,6 +121,7 @@ FLAG_LABELS = [
     ("bank_snap", "Bank line sticks to pocket"),
     ("auto_size", "Auto size (all sides together)"),
     ("ball_detect", "Auto-centre on ball (reads screen)"),
+    ("yolo_detect", "AI ball finder (best.pt)"),
     ("react_shot", "React shot (hides bank / double bank)"),
     ("hide_circles", "Hide all circles"),
 ]
@@ -129,7 +143,8 @@ SHORTCUTS = [
     (", / .", "Make the overlay balls smaller / bigger (Shift = bigger step)"),
     ("W", "React shot: re-lock C onto the white ball"),
     ("G", "Toggle ghost ball + cut angle"),
-    ("T", "Toggle red ball-width path on the bank line"),
+    ("T", "Red ball-width path + pocket glow on every line (single, pocket, bank, React)"),
+    ("Q", "AI ball finder (best.pt) on / off"),
     ("S", "Bank line sticks to pocket on / off"),
     ("M", "Auto size / manual size"),
     ("B", "Auto-centre circle on clicked ball"),
@@ -655,6 +670,67 @@ class Overlay(QtWidgets.QWidget):
         self.locked = not self.locked
         self.toast("Locked 🔒" if self.locked else "Unlocked 🔓")
 
+    # ---------------- Red ball-width path + pocket glow -----------------
+    def _red_on(self) -> bool:
+        return bool(self.flags["three_line"])
+
+    def _rail_reach(self) -> float:
+        """Max distance from a pocket centre for a line that ends at the ball-centre rail to count as going in."""
+        return self.pocket_radius * 1.4 + self._bounce_gap() * 1.5
+
+    def _paint_band(self, painter, segs):
+        """Red band exactly as wide as the ball along `segs` (list of (QPointF, QPointF)).
+
+        Drawn as ONE stroked path, so where pieces meet (rail bounces, lines leaving the same point) the colour
+        does not get darker. Call it BEFORE the normal lines so they sit on top.
+        """
+        if not segs:
+            return
+        red = QtGui.QColor(*SIZING["three_line_color"])
+        red.setAlpha(SIZING["three_line_alpha"])
+        width = 2 * self.ball_radius * SIZING["three_line_ball_scale"]
+        path = QtGui.QPainterPath()
+        cur = None
+        for a, b in segs:
+            if cur is None or dist(cur, a) > 0.5:
+                path.moveTo(a)
+            path.lineTo(b)
+            cur = b
+        painter.setBrush(QtCore.Qt.NoBrush)
+        painter.setPen(QtGui.QPen(red, width, cap=QtCore.Qt.RoundCap, join=QtCore.Qt.RoundJoin))
+        painter.drawPath(path)
+
+    def _pocket_for(self, a: QtCore.QPointF, b: QtCore.QPointF, max_end_dist: float | None = None):
+        """The pocket (QPointF) a ball enters when it rolls from a towards b and beyond, or None."""
+        idx = geometry.pocket_on_line(
+            _xy(a),
+            _xy(b),
+            self._cushion_rect(),
+            self.pocket_radius * SIZING["pocket_glow_tol"],
+            SIZING["pocket_entry_max_deg"],
+            max_end_dist,
+        )
+        return None if idx is None else self.pocket_centers()[idx]
+
+    def _paint_pocket_glow(self, painter, pk: QtCore.QPointF):
+        """Soft green glow + ring on a pocket: the red path really drops into it."""
+        pulse = self._pulse()
+        base = QtGui.QColor(*SIZING["pocket_glow_color"])
+        radius = self.pocket_radius * SIZING["pocket_glow_scale"] * (1.0 + 0.12 * pulse)
+        grad = QtGui.QRadialGradient(pk, radius)
+        for stop, alpha in ((0.0, 200 + int(40 * pulse)), (0.45, 110), (1.0, 0)):
+            c = QtGui.QColor(base)
+            c.setAlpha(alpha)
+            grad.setColorAt(stop, c)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(QtGui.QBrush(grad))
+        painter.drawEllipse(pk, radius, radius)
+        ring = QtGui.QColor(base)
+        ring.setAlpha(255)
+        painter.setBrush(QtCore.Qt.NoBrush)
+        painter.setPen(QtGui.QPen(ring, 2.5))
+        painter.drawEllipse(pk, self.pocket_radius + 2, self.pocket_radius + 2)
+
     # ---------------- React shot -----------------
     @staticmethod
     def _segment_circle_hit(a, b, c, r):
@@ -757,10 +833,20 @@ class Overlay(QtWidgets.QWidget):
         out = []
         if segs:
             out = [(_pt(target), _pt(segs[0][1]))] + [(_pt(a), _pt(b)) for a, b in segs[1:]]
+            # does the last leg run into a pocket (after a rail bounce)?
+            last_a = out[-1][0]
+            last_b = out[-1][1]
+            return cue_out, impact, out, self._pocket_for(last_a, last_b, max_end_dist=self._rail_reach())
         return cue_out, impact, out, None
 
     def _paint_react(self, painter, thick):
         cue_segs, impact, tgt_segs, pocket = self._react_geometry()
+        if self._red_on():
+            self._paint_band(painter, cue_segs)
+            band_t = list(tgt_segs)
+            if pocket is not None and band_t and dist(band_t[-1][1], pocket) > 1.0:
+                band_t[-1] = (band_t[-1][0], pocket)  # run the band the whole way into the pocket
+            self._paint_band(painter, band_t)
         bank_pen = QtGui.QPen(self.color_universal, max(2, thick + 1), cap=QtCore.Qt.RoundCap)
         for i, (s, e2) in enumerate(cue_segs):
             self._draw_shadow_line(painter, s, e2, narrow=True)
@@ -806,10 +892,74 @@ class Overlay(QtWidgets.QWidget):
                 color=self._rgba(int(120 + 130 * self._pulse())),
                 width=2,
             )
+            if self._red_on():
+                self._paint_pocket_glow(painter, pocket)
         return cue_segs, pocket is not None
 
+    def _use_ai(self) -> bool:
+        """True when the AI ball finder is switched on and best.pt (+ ultralytics) can be used."""
+        if not self.flags["yolo_detect"]:
+            return False
+        if vision.yolo_available():
+            return True
+        if not getattr(self, "_ai_warned", False):
+            self._ai_warned = True
+            self.toast("AI finder off: pip install ultralytics and put best.pt in pool_aim/models/")
+        return False
+
+    def _read_scene(self, rgb, dpr, ox, oy):
+        """Find every ball, the cue ball and the target ball in a table screenshot.
+
+        Uses the AI model (best.pt) first and the colour-based finder as a backup.
+        Returns (scene, to_crop, r_px); positions in `scene` are crop pixels.
+        """
+        r_px = self.ball_radius * dpr
+        to_crop = lambda p: ((p.x() - ox) * dpr, (p.y() - oy) * dpr)  # noqa: E731
+        cl, ct, cr, cb = self._cushion_rect()
+        pad = r_px * 0.8  # ignore rail highlights hugging the edge
+        bounds = ((cl - ox) * dpr + pad, (ct - oy) * dpr + pad, (cr - ox) * dpr - pad, (cb - oy) * dpr - pad)
+        pockets = [(*to_crop(c), self.pocket_radius * dpr * 1.3) for c in self.pocket_centers()]
+        use_ai = self._use_ai()
+        if use_ai and not vision.model_loaded():
+            self.toast("Loading AI model...")
+            QtWidgets.QApplication.processEvents()
+        scene = vision.locate_scene(
+            rgb,
+            r_px,
+            exclude=pockets,
+            bounds=bounds,
+            threshold=SIZING["auto_target_min_contrast"],
+            use_ai=use_ai,
+            conf=SIZING["yolo_conf"],
+            imgsz=SIZING["yolo_imgsz"],
+        )
+        return scene, to_crop, r_px
+
+    def _target_path(self, rgb, scene, target_xy, cue_xy, r_px, balls):
+        """Where the target ball goes: ((ball_cx, ball_cy), (ux, uy)) in crop pixels, or None.
+
+        1) the game's "Target line" found by the AI (the line crossing the target ball), pointed away from the cue ball
+           (or toward the long side of the line when there is no usable cue ball)
+        2) otherwise the colour-based search for the game's short ball-path line
+        """
+        if target_xy is not None:
+            # a "cue" that is really the target ball itself (C already on it) is not a cue
+            if cue_xy is not None and math.hypot(cue_xy[0] - target_xy[0], cue_xy[1] - target_xy[1]) <= r_px * 2.5:
+                cue_xy = None
+            for box in scene.target_lines:
+                d = vision.target_line_direction(rgb, box, target_xy, cue_xy, r_px)
+                if d is not None:
+                    return (float(target_xy[0]), float(target_xy[1])), d
+        if cue_xy is None:
+            return None
+        hint = (target_xy[0], target_xy[1], r_px) if target_xy is not None else None
+        return vision.detect_target_and_path(rgb, cue_xy, r_px, balls, target_hint=hint)
+
     def lock_cue_ball(self):
-        """Put C on the white ball (reads the screen once). Only works in React shot mode."""
+        """Put C on the white ball (reads the screen once). Only works in React shot mode.
+
+        With the AI finder on, T is also put on the ball the game marks as the target.
+        """
         if not self.flags["react_shot"]:
             self.toast("Turn on React shot (E) first")
             return
@@ -821,21 +971,19 @@ class Overlay(QtWidgets.QWidget):
             self.toast("Could not read the screen")
             return
         rgb, dpr, (ox, oy) = grabbed
-        r_px = self.ball_radius * dpr
-        to_crop = lambda p: ((p.x() - ox) * dpr, (p.y() - oy) * dpr)  # noqa: E731
-        cl, ct, cr, cb = self._cushion_rect()
-        pad = r_px * 0.8
-        bounds = ((cl - ox) * dpr + pad, (ct - oy) * dpr + pad, (cr - ox) * dpr - pad, (cb - oy) * dpr - pad)
-        pockets = [(*to_crop(c), self.pocket_radius * dpr * 1.3) for c in self.pocket_centers()]
-        balls = vision.find_balls(
-            rgb, r_px, exclude=pockets, bounds=bounds, threshold=SIZING["auto_target_min_contrast"]
-        )
-        cue = vision.find_cue_ball(rgb, balls, r_px, exclude_xy=to_crop(self.p3))
+        scene, to_crop, r_px = self._read_scene(rgb, dpr, ox, oy)
+        cue = scene.cue
+        if scene.source != "ai" or cue is None:
+            cue = vision.find_cue_ball(rgb, scene.balls, r_px, exclude_xy=to_crop(self.p3))
         if cue is None:
             self.toast("Could not find the white ball, drag C onto it")
             return
         self.p1 = self._clamp_point_to_table(QtCore.QPointF(cue[0] / dpr + ox, cue[1] / dpr + oy))
-        self.toast("C locked on white ball")
+        if scene.target is not None:
+            self.p3 = self._clamp_point_to_table(QtCore.QPointF(scene.target[0] / dpr + ox, scene.target[1] / dpr + oy))
+            self.toast("C on white ball, T on target ball")
+        else:
+            self.toast("C locked on white ball")
         self.update()
 
     # ------------- Geometry helpers -------------
@@ -1012,6 +1160,8 @@ class Overlay(QtWidgets.QWidget):
         thick = self.line_thickness
         pen_main = QtGui.QPen(self.color_universal, thick, cap=QtCore.Qt.RoundCap)
         react = self.flags["react_shot"]
+        red_on = self._red_on()
+        glows: list[QtCore.QPointF] = []  # pockets the red path really drops into (drawn on top of the lines)
 
         # Table outline: playable rectangle with a round bump at every pocket
         cl, ct, cr, cb = self._cushion_rect()
@@ -1027,6 +1177,14 @@ class Overlay(QtWidgets.QWidget):
 
         # Pocket lines from marker
         if self.flags["lines"]:
+            if red_on:
+                # red band only on the pockets the ball can really drop into from here
+                centres = self.pocket_centers()
+                ok = geometry.makeable_pockets(
+                    _xy(self.marker), self._cushion_rect(), 2 * self.ball_radius, SIZING["pocket_entry_max_deg"]
+                )
+                self._paint_band(painter, [(self.marker, centres[i]) for i in ok])
+                glows.extend(centres[i] for i in ok)
             for c in self.pocket_centers():
                 self._draw_shadow_line(painter, self.marker, c)
             painter.setPen(pen_main)
@@ -1039,6 +1197,11 @@ class Overlay(QtWidgets.QWidget):
 
         # Single aim line (hidden in React shot mode)
         if self.flags["single"] and not react:
+            if red_on and dist(self.p1, end) > 1:
+                self._paint_band(painter, [(self.p1, end)])
+                pk = self._pocket_for(self.p1, end)
+                if pk is not None:
+                    glows.append(pk)
             self._draw_shadow_line(painter, self.p1, end)
             painter.setPen(pen_main)
             painter.drawLine(self.p1, end)
@@ -1092,16 +1255,21 @@ class Overlay(QtWidgets.QWidget):
                 self._snap_active = False
                 self._snap_endpoint = None
 
-            # Red ball path (key T): ONE wide line on the main bank line, exactly as wide as the
-            # ball, so you can see where the ball travels. Drawn first, the normal line sits on top.
-            if self.flags["three_line"] and segments:
-                red = QtGui.QColor(*SIZING["three_line_color"])
-                red.setAlpha(SIZING["three_line_alpha"])
-                band_w = 2 * self.ball_radius * SIZING["three_line_ball_scale"]
-                band_pen = QtGui.QPen(red, band_w, cap=QtCore.Qt.RoundCap, join=QtCore.Qt.RoundJoin)
-                painter.setPen(band_pen)
-                for s, e2 in segments:
-                    painter.drawLine(s, e2)
+            # Red ball-width path (key T): one band as wide as the ball along the whole bank line.
+            # Drawn first, the normal line sits on top. When the last leg really drops into a pocket the
+            # band runs all the way into it and that pocket glows.
+            if red_on and segments:
+                if snapped:
+                    pk = QtCore.QPointF(self._snap_endpoint)
+                else:
+                    pk = self._pocket_for(*segments[-1], max_end_dist=self._rail_reach())
+                band = list(segments)
+                if pk is not None:
+                    glows.append(pk)
+                    snapped = True
+                    if dist(band[-1][1], pk) > 1.0:
+                        band[-1] = (band[-1][0], pk)
+                self._paint_band(painter, band)
 
             for i, (s, e2) in enumerate(segments):
                 self._draw_shadow_line(painter, s, e2, narrow=True)
@@ -1116,6 +1284,9 @@ class Overlay(QtWidgets.QWidget):
         else:
             self._snap_active = False
             self._snap_endpoint = None
+
+        for pk in glows:
+            self._paint_pocket_glow(painter, pk)
 
         # Ghost ball + cut angle (not used in React shot mode)
         info = None
@@ -1319,6 +1490,7 @@ class Overlay(QtWidgets.QWidget):
             QtCore.Qt.Key_S: lambda: self.set_flag("bank_snap", not self.flags["bank_snap"], notify=True),
             QtCore.Qt.Key_M: lambda: self.set_flag("auto_size", not self.flags["auto_size"], notify=True),
             QtCore.Qt.Key_B: lambda: self.set_flag("ball_detect", not self.flags["ball_detect"], notify=True),
+            QtCore.Qt.Key_Q: lambda: self.set_flag("yolo_detect", not self.flags["yolo_detect"], notify=True),
             QtCore.Qt.Key_E: lambda: self.set_flag("react_shot", not self.flags["react_shot"], notify=True),
             QtCore.Qt.Key_W: self.lock_cue_ball,
             QtCore.Qt.Key_Y: lambda: self.set_flag("hide_circles", not self.flags["hide_circles"], notify=True),
@@ -1405,6 +1577,15 @@ class Overlay(QtWidgets.QWidget):
         if not vision.available():
             self.toast("Install opencv-python-headless + numpy for ball detection")
             return None
+        if self._use_ai():  # the AI needs the whole table in view, a tiny crop is not enough
+            grabbed = self._grab_table_crop()
+            if grabbed is not None:
+                rgb, dpr, (ox, oy) = grabbed
+                scene, to_crop, r_px = self._read_scene(rgb, dpr, ox, oy)
+                if scene.source == "ai":
+                    ball = vision.nearest_ball(scene.balls, to_crop(pos), r_px * 1.6)
+                    if ball is not None:
+                        return QtCore.QPointF(ball[0] / dpr + ox, ball[1] / dpr + oy)
         half = max(24, int(self.ball_radius * 4))
         gp = self.mapToGlobal(QtCore.QPoint(int(pos.x()), int(pos.y())))
         screen = QtGui.QGuiApplication.screenAt(gp) or self.screen()
@@ -1468,25 +1649,13 @@ class Overlay(QtWidgets.QWidget):
             return
         rgb, dpr, (ox, oy) = grabbed
 
-        r_px = self.ball_radius * dpr
-        to_crop = lambda p: ((p.x() - ox) * dpr, (p.y() - oy) * dpr)  # noqa: E731
+        scene, to_crop, r_px = self._read_scene(rgb, dpr, ox, oy)
+        balls = scene.balls
 
-        cl, ct, cr, cb = self._cushion_rect()
-        pad = r_px * 0.8  # ignore rail highlights hugging the edge
-        bounds = (
-            (cl - ox) * dpr + pad,
-            (ct - oy) * dpr + pad,
-            (cr - ox) * dpr - pad,
-            (cb - oy) * dpr - pad,
-        )
-        pockets = [(*to_crop(c), self.pocket_radius * dpr * 1.3) for c in self.pocket_centers()]
-
-        balls = vision.find_balls(
-            rgb, r_px, exclude=pockets, bounds=bounds, threshold=SIZING["auto_target_min_contrast"]
-        )
-
-        # snap the C circle onto the cue ball if it is on / next to one
-        cue = vision.nearest_ball(balls, to_crop(self.p1), r_px * 2.5)
+        # snap the C circle onto the cue ball (AI: the white ball anywhere; otherwise the ball C is on / next to)
+        cue = scene.cue if (scene.source == "ai" and scene.cue) else None
+        if cue is None:
+            cue = vision.nearest_ball(balls, to_crop(self.p1), r_px * 2.5)
         if cue is not None:
             self.p1 = self._clamp_point_to_table(QtCore.QPointF(cue[0] / dpr + ox, cue[1] / dpr + oy))
 
@@ -1494,11 +1663,18 @@ class Overlay(QtWidgets.QWidget):
         # ball that shows where it will travel. C goes on the target ball, 8 goes along that
         # short line (the direction the target ball will move), not along the arriving line.
         start = to_crop(self.p1)
-        found = vision.detect_target_and_path(rgb, start, r_px, balls)
+        target_xy = scene.target[:2] if scene.target is not None else None
+        if target_xy is not None:
+            found = self._target_path(rgb, scene, target_xy, start, r_px, balls)
+        else:
+            found = vision.detect_target_and_path(rgb, start, r_px, balls)
         if found is None:
             if os.environ.get("POOL_AIM_DEBUG"):
                 log.info("Auto-target debug picture: %s", vision.debug_dump(rgb, balls, start, None, r_px))
-            self.toast("Could not find the game's ball-path line")
+            if scene.target:
+                self.toast("Target ball found, but not the game's ball-path line")
+            else:
+                self.toast("Could not find the game's ball-path line")
             return
         (bx, by), (ux, uy) = found
 
@@ -1544,25 +1720,20 @@ class Overlay(QtWidgets.QWidget):
             return
         rgb, dpr, (ox, oy) = grabbed
 
-        r_px = self.ball_radius * dpr
-        to_crop = lambda p: ((p.x() - ox) * dpr, (p.y() - oy) * dpr)  # noqa: E731
-        cl, ct, cr, cb = self._cushion_rect()
-        pad = r_px * 0.8
-        bounds = ((cl - ox) * dpr + pad, (ct - oy) * dpr + pad, (cr - ox) * dpr - pad, (cb - oy) * dpr - pad)
-        pockets = [(*to_crop(c), self.pocket_radius * dpr * 1.3) for c in self.pocket_centers()]
-        balls = vision.find_balls(
-            rgb, r_px, exclude=pockets, bounds=bounds, threshold=SIZING["auto_target_min_contrast"]
-        )
+        scene, to_crop, r_px = self._read_scene(rgb, dpr, ox, oy)
+        balls = scene.balls
 
-        # The target ball is the one under C (C itself is NOT moved).
+        # The target ball is the AI's "Target ball" (or else the ball under C). C itself is NOT moved.
         c_crop = to_crop(self.p1)
-        target = vision.nearest_ball(balls, c_crop, r_px * 2.5)
+        target = scene.target or vision.nearest_ball(balls, c_crop, r_px * 2.5)
         target_xy = (target[0], target[1]) if target is not None else c_crop
-        cue = vision.find_cue_ball(rgb, balls, r_px, exclude_xy=target_xy)
+        cue = scene.cue if scene.source == "ai" else None
+        if cue is None:
+            cue = vision.find_cue_ball(rgb, balls, r_px, exclude_xy=target_xy)
         if cue is None:
             self.toast("Could not find the cue ball")
             return
-        found = vision.detect_target_and_path(rgb, (cue[0], cue[1]), r_px, [(target_xy[0], target_xy[1], r_px)])
+        found = self._target_path(rgb, scene, target_xy, (cue[0], cue[1]), r_px, [(target_xy[0], target_xy[1], r_px)])
         if found is None:
             self.toast("Could not find the game's ball-path line")
             return
