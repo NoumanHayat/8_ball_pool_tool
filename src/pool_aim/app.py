@@ -2,8 +2,8 @@
 
 A transparent always-on-top overlay: it draws guides on screen and never injects into
 or modifies any other process. Only if you switch on "Auto-centre on ball" (or press P for
-auto-target, or use React shot) does it take a small screenshot at that moment to find a
-ball's centre (see vision.py).
+auto-target, or use React shot, or press S to save a screenshot) does it take a screenshot
+at that moment (see vision.py for the ball finding).
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ import logging
 import math
 import sys
 import time
+from datetime import datetime
+from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
@@ -30,7 +32,7 @@ SIZING = {
     "min_width": 120,
     "min_height": 80,
     # Pockets (bigger = drawn bigger + more forgiving tolerances)
-    "pocket_radius": 20.0,
+    "pocket_radius": 15.0,
     # Distance from the outer box to the cushion (inner playable edge). Pocket centres sit
     # on the cushion rectangle. Kept at 14 so the cushion rectangle and bank maths do not change
     # when the pockets grow; set it equal to pocket_radius if you want the outer box to wrap the pockets.
@@ -64,9 +66,9 @@ SIZING = {
     "react_target_banks": 2,  # max rail hits for the target-ball line
     "react_pocket_tol": 1.0,  # target line "goes in" if it misses pocket centre by < radius * this
     "react_target_color": (0, 0, 0),
-    # Pocket glow (shown with the red ball-width path, key T): the glow lights up when the path really
-    # drops into a pocket. The line must pass within (pocket_radius * pocket_glow_tol) of the pocket centre
-    # and arrive at no more than pocket_entry_max_deg off straight-in (more than that hits the pocket jaw).
+    # Pocket glow (key N, works with or without the red path): the glow lights up by itself when the line
+    # really drops into a pocket. The line must pass within (pocket_radius * pocket_glow_tol) of the pocket
+    # centre and arrive at no more than pocket_entry_max_deg off straight-in (more than that hits the pocket jaw).
     "pocket_glow_tol": 0.9,
     "pocket_entry_max_deg": 62.0,
     "pocket_glow_color": (76, 217, 100),
@@ -79,6 +81,9 @@ SIZING = {
     # Bigger values draw a larger circle that is slid back along the cue line so it still just
     # touches the T ball. Only the drawing changes: the shot maths always uses the real contact point.
     "impact_circle_scale": 1.0,
+    # Screenshot (key S): folder the pictures are saved in.
+    "screenshot_dir": str(Path.home() / "Desktop" / "HelloWorld" / "8pool" / "8-Ball-Pool-Aim-tool" / "Ai" / "TrainingData"),
+
     # Drawing / interaction
     "corner_radius": 22.0,
     "border_width": 3,
@@ -97,6 +102,7 @@ DEFAULT_FLAGS = {
     "bank": True,
     "double_bank": False,
     "three_line": False,
+    "pocket_glow": True,
     "ghost": False,
     "hud": False,
     "animate": False,
@@ -113,12 +119,13 @@ FLAG_LABELS = [
     ("single", "Single aim line"),
     ("bank", "Bank shot"),
     ("double_bank", "Double bank shot"),
-    ("three_line", "Red ball-width path + pocket glow (all lines)"),
+    ("three_line", "Red ball-width path (T)"),
+    ("pocket_glow", "Pocket glow when the shot goes in (N)"),
     ("ghost", "Ghost ball + cut angle"),
     ("hud", "Shot info HUD"),
     ("animate", "Animations"),
     ("snap", "Snap balls to pockets"),
-    ("bank_snap", "Bank line sticks to pocket"),
+    ("bank_snap", "Bank line sticks to pocket (Shift+S)"),
     ("auto_size", "Auto size (all sides together)"),
     ("ball_detect", "Auto-centre on ball (reads screen)"),
     ("yolo_detect", "AI ball finder (best.pt)"),
@@ -137,15 +144,14 @@ SHORTCUTS = [
     ("E", "React shot: C on cue ball, A sets angle, T on target ball"),
     ("Y", "Hide / show all circles"),
     ("U (React shot)", "Match line to the game line"),
-    ("Left / Right", "React shot: turn T ball path (angle 1), Shift = bigger step"),
-    ("Up / Down", "React shot: turn T ball after rail bounce (angle 2)"),
-    ("0", "Reset both T ball angles to 0"),
     (", / .", "Make the overlay balls smaller / bigger (Shift = bigger step)"),
     ("W", "React shot: re-lock C onto the white ball"),
     ("G", "Toggle ghost ball + cut angle"),
-    ("T", "Red ball-width path + pocket glow on every line (single, pocket, bank, React)"),
+    ("T", "Red ball-width path on / off (single, pocket, bank, React)"),
+    ("N", "Pocket glow on / off (lights up by itself when the shot goes in)"),
     ("Q", "AI ball finder (best.pt) on / off"),
-    ("S", "Bank line sticks to pocket on / off"),
+    ("S", "Save a screenshot of the table (overlay hidden)"),
+    ("Shift+S", "Bank line sticks to pocket on / off"),
     ("M", "Auto size / manual size"),
     ("B", "Auto-centre circle on clicked ball"),
     ("+  /  -", "Auto size: grow / shrink all sides"),
@@ -254,10 +260,7 @@ class Overlay(QtWidgets.QWidget):
         self.locked = False
         self.show_help = False
         self.line_thickness = SIZING["line_thickness"]
-        # Two tuning angles for the T ball path in React shot (degrees, + = clockwise on screen)
         self.ball_ratio = SIZING["ball_radius_ratio"]  # ball radius / table width, tune live with , and .
-        self.angle_t = 0.0  # turns the direction T leaves with, right after the hit
-        self.angle_bank = 0.0  # extra turn applied every time the T ball bounces off a rail
         self.window_opacity = 0.95
         self.color_universal = QtGui.QColor(255, 255, 255)
         self.setWindowOpacity(self.window_opacity)
@@ -393,10 +396,6 @@ class Overlay(QtWidgets.QWidget):
             v, "Overlay opacity", 30, 100, int(self.window_opacity * 100), self._on_opacity_changed
         )
 
-        self._angle_widgets = {}
-        self._add_angle_slider(v, "T ball angle 1", "angle_t")
-        self._add_angle_slider(v, "T ball angle 2 (bank)", "angle_bank")
-
         v.addWidget(QtWidgets.QLabel("Colour theme"))
         sw_row = QtWidgets.QHBoxLayout()
         sw_row.setSpacing(6)
@@ -428,6 +427,7 @@ class Overlay(QtWidgets.QWidget):
                 ("Swap balls (X)", self.swap_balls),
                 ("Auto-target (P)", self.auto_target_ball),
                 ("Lock C on white (W)", self.lock_cue_ball),
+                ("Screenshot (S)", self.save_screenshot),
                 ("Reset (R)", self.reset_all),
                 ("Save", self.save_config),
                 ("Load", self.load_config),
@@ -440,7 +440,9 @@ class Overlay(QtWidgets.QWidget):
             grid.addWidget(b, i // 2, i % 2)
         v.addLayout(grid)
 
-        note = QtWidgets.QLabel("Screen is read only on Auto-centre click, P or React shot · no network")
+        note = QtWidgets.QLabel(
+            "Screen is read only on Auto-centre click, P, React shot or Screenshot (S) · no network"
+        )
         note.setObjectName("muted")
         note.setWordWrap(True)
         v.addWidget(note)
@@ -458,39 +460,7 @@ class Overlay(QtWidgets.QWidget):
         layout.addLayout(h)
         return s
 
-    def _add_angle_slider(self, layout, label, attr):
-        h = QtWidgets.QHBoxLayout()
-        h.addWidget(QtWidgets.QLabel(label), 1)
-        val = QtWidgets.QLabel(f"{getattr(self, attr):+.1f}°")
-        val.setFixedWidth(46)
-        s = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-        s.setRange(-200, 200)  # tenths of a degree: -20.0 .. +20.0
-        s.setValue(int(round(getattr(self, attr) * 10)))
-        s.setFixedWidth(100)
-        s.valueChanged.connect(lambda v, a=attr: self.set_angle(a, v / 10.0, from_slider=True))
-        h.addWidget(val)
-        h.addWidget(s)
-        layout.addLayout(h)
-        self._angle_widgets[attr] = (s, val)
-
-    def set_angle(self, attr, value, from_slider=False, notify=False):
-        value = max(-20.0, min(20.0, round(value, 1)))
-        setattr(self, attr, value)
-        s, lab = self._angle_widgets.get(attr, (None, None)) if hasattr(self, "_angle_widgets") else (None, None)
-        if lab is not None:
-            lab.setText(f"{value:+.1f}°")
-        if s is not None and not from_slider:
-            s.blockSignals(True)
-            s.setValue(int(round(value * 10)))
-            s.blockSignals(False)
-        if notify:
-            name = "T angle 1" if attr == "angle_t" else "T angle 2 (bank)"
-            self.toast(f"{name}: {value:+.1f}°")
-        self.update()
-
     def _sync_panel(self):
-        for attr in ("angle_t", "angle_bank"):
-            self.set_angle(attr, getattr(self, attr))
         for key, sw in self._switches.items():
             sw.blockSignals(True)
             sw.setChecked(self.flags[key])
@@ -674,6 +644,10 @@ class Overlay(QtWidgets.QWidget):
     def _red_on(self) -> bool:
         return bool(self.flags["three_line"])
 
+    def _glow_on(self) -> bool:
+        """Pocket glow is independent of the red path: it lights up on its own when the line goes in."""
+        return bool(self.flags["pocket_glow"])
+
     def _rail_reach(self) -> float:
         """Max distance from a pocket centre for a line that ends at the ball-centre rail to count as going in."""
         return self.pocket_radius * 1.4 + self._bounce_gap() * 1.5
@@ -713,7 +687,7 @@ class Overlay(QtWidgets.QWidget):
         return None if idx is None else self.pocket_centers()[idx]
 
     def _paint_pocket_glow(self, painter, pk: QtCore.QPointF):
-        """Soft green glow + ring on a pocket: the red path really drops into it."""
+        """Soft green glow + ring on a pocket: the line really drops into it."""
         pulse = self._pulse()
         base = QtGui.QColor(*SIZING["pocket_glow_color"])
         radius = self.pocket_radius * SIZING["pocket_glow_scale"] * (1.0 + 0.12 * pulse)
@@ -748,39 +722,6 @@ class Overlay(QtWidgets.QWidget):
         t = (-qb - math.sqrt(disc)) / (2 * qa)
         return t if 0.0 <= t <= 1.0 else None
 
-    @staticmethod
-    def _rotate(v, degrees):
-        """Rotate vector v by `degrees` (positive = clockwise on screen)."""
-        if not degrees:
-            return v
-        a = math.radians(degrees)
-        c, s_ = math.cos(a), math.sin(a)
-        return (v[0] * c - v[1] * s_, v[0] * s_ + v[1] * c)
-
-    def _bounce_path(self, start, v, rect, max_banks, bank_deg):
-        """Like geometry.bank_segments, but turns the ball by `bank_deg` after every rail hit (angle 2)."""
-        left, top, right, bottom = rect
-        pos, (vx, vy) = start, v
-        out = []
-        for _ in range(max(0, max_banks)):
-            seg = geometry.bank_segments(pos, (vx, vy), rect, 1)
-            if not seg:
-                break
-            a, b = seg[0]
-            out.append((a, b))
-            vertical_rail = abs(b[0] - left) < 1e-4 or abs(b[0] - right) < 1e-4
-            if vertical_rail:
-                vx = -vx
-            else:
-                vy = -vy
-            if bank_deg:
-                rx, ry = self._rotate((vx, vy), bank_deg)
-                inward = rx * vx > 0 if vertical_rail else ry * vy > 0
-                if inward:  # never turn the ball back into the rail
-                    vx, vy = rx, ry
-            pos = b
-        return out
-
     def _react_geometry(self):
         """Returns (cue_segments, impact_point, target_segments, target_pocket_point).
 
@@ -813,7 +754,6 @@ class Overlay(QtWidgets.QWidget):
         u = geometry.unit(impact, target)
         if u == (0.0, 0.0):
             return cue_out, impact, [], None
-        u = self._rotate(u, self.angle_t)  # angle 1: tuning of the direction T leaves with
 
         # Does the target ball go straight into a pocket?
         tol = self.pocket_radius * SIZING["react_pocket_tol"]
@@ -829,7 +769,7 @@ class Overlay(QtWidgets.QWidget):
 
         # Otherwise it travels to the rail and bounces.
         tstart = geometry.clamp_to_rect(target, rect)
-        segs = self._bounce_path(tstart, u, rect, SIZING["react_target_banks"], self.angle_bank)
+        segs = geometry.bank_segments(tstart, u, rect, SIZING["react_target_banks"])
         out = []
         if segs:
             out = [(_pt(target), _pt(segs[0][1]))] + [(_pt(a), _pt(b)) for a, b in segs[1:]]
@@ -892,7 +832,7 @@ class Overlay(QtWidgets.QWidget):
                 color=self._rgba(int(120 + 130 * self._pulse())),
                 width=2,
             )
-            if self._red_on():
+            if self._glow_on():
                 self._paint_pocket_glow(painter, pocket)
         return cue_segs, pocket is not None
 
@@ -1161,7 +1101,8 @@ class Overlay(QtWidgets.QWidget):
         pen_main = QtGui.QPen(self.color_universal, thick, cap=QtCore.Qt.RoundCap)
         react = self.flags["react_shot"]
         red_on = self._red_on()
-        glows: list[QtCore.QPointF] = []  # pockets the red path really drops into (drawn on top of the lines)
+        glow_on = self._glow_on()
+        glows: list[QtCore.QPointF] = []  # pockets the line really drops into (drawn on top of the lines)
 
         # Table outline: playable rectangle with a round bump at every pocket
         cl, ct, cr, cb = self._cushion_rect()
@@ -1177,14 +1118,16 @@ class Overlay(QtWidgets.QWidget):
 
         # Pocket lines from marker
         if self.flags["lines"]:
-            if red_on:
-                # red band only on the pockets the ball can really drop into from here
+            if red_on or glow_on:
+                # only the pockets the ball can really drop into from here
                 centres = self.pocket_centers()
                 ok = geometry.makeable_pockets(
                     _xy(self.marker), self._cushion_rect(), 2 * self.ball_radius, SIZING["pocket_entry_max_deg"]
                 )
-                self._paint_band(painter, [(self.marker, centres[i]) for i in ok])
-                glows.extend(centres[i] for i in ok)
+                if red_on:
+                    self._paint_band(painter, [(self.marker, centres[i]) for i in ok])
+                if glow_on:
+                    glows.extend(centres[i] for i in ok)
             for c in self.pocket_centers():
                 self._draw_shadow_line(painter, self.marker, c)
             painter.setPen(pen_main)
@@ -1197,11 +1140,13 @@ class Overlay(QtWidgets.QWidget):
 
         # Single aim line (hidden in React shot mode)
         if self.flags["single"] and not react:
-            if red_on and dist(self.p1, end) > 1:
-                self._paint_band(painter, [(self.p1, end)])
-                pk = self._pocket_for(self.p1, end)
-                if pk is not None:
-                    glows.append(pk)
+            if dist(self.p1, end) > 1:
+                if red_on:
+                    self._paint_band(painter, [(self.p1, end)])
+                if glow_on:
+                    pk = self._pocket_for(self.p1, end)
+                    if pk is not None:
+                        glows.append(pk)
             self._draw_shadow_line(painter, self.p1, end)
             painter.setPen(pen_main)
             painter.drawLine(self.p1, end)
@@ -1255,21 +1200,23 @@ class Overlay(QtWidgets.QWidget):
                 self._snap_active = False
                 self._snap_endpoint = None
 
-            # Red ball-width path (key T): one band as wide as the ball along the whole bank line.
-            # Drawn first, the normal line sits on top. When the last leg really drops into a pocket the
-            # band runs all the way into it and that pocket glows.
-            if red_on and segments:
+            # Does the last leg really drop into a pocket? Then (a) the pocket glows by itself (key N) and
+            # (b) the red ball-width band (key T), if on, runs all the way into it. Drawn first, the normal
+            # line sits on top.
+            if segments and (red_on or glow_on):
                 if snapped:
                     pk = QtCore.QPointF(self._snap_endpoint)
                 else:
                     pk = self._pocket_for(*segments[-1], max_end_dist=self._rail_reach())
                 band = list(segments)
                 if pk is not None:
-                    glows.append(pk)
+                    if glow_on:
+                        glows.append(pk)
                     snapped = True
-                    if dist(band[-1][1], pk) > 1.0:
+                    if red_on and dist(band[-1][1], pk) > 1.0:
                         band[-1] = (band[-1][0], pk)
-                self._paint_band(painter, band)
+                if red_on:
+                    self._paint_band(painter, band)
 
             for i, (s, e2) in enumerate(segments):
                 self._draw_shadow_line(painter, s, e2, narrow=True)
@@ -1402,8 +1349,6 @@ class Overlay(QtWidgets.QWidget):
         parts.append("Auto size" if self.flags["auto_size"] else "Manual size")
         if self.flags["react_shot"]:
             parts.append("React shot")
-            if self.angle_t or self.angle_bank:
-                parts.append(f"T angle {self.angle_t:+.1f}° / bank {self.angle_bank:+.1f}°")
         if info:
             diff = geometry.difficulty(info["angle"], info["length"], self.table_rect.width())
             parts.append(f"Cut {info['angle']:.0f}° → pocket {info['pocket']}")
@@ -1487,7 +1432,7 @@ class Overlay(QtWidgets.QWidget):
             QtCore.Qt.Key_H: lambda: self.set_flag("hud", not self.flags["hud"], notify=True),
             QtCore.Qt.Key_A: lambda: self.set_flag("animate", not self.flags["animate"], notify=True),
             QtCore.Qt.Key_T: lambda: self.set_flag("three_line", not self.flags["three_line"], notify=True),
-            QtCore.Qt.Key_S: lambda: self.set_flag("bank_snap", not self.flags["bank_snap"], notify=True),
+            QtCore.Qt.Key_N: lambda: self.set_flag("pocket_glow", not self.flags["pocket_glow"], notify=True),
             QtCore.Qt.Key_M: lambda: self.set_flag("auto_size", not self.flags["auto_size"], notify=True),
             QtCore.Qt.Key_B: lambda: self.set_flag("ball_detect", not self.flags["ball_detect"], notify=True),
             QtCore.Qt.Key_Q: lambda: self.set_flag("yolo_detect", not self.flags["yolo_detect"], notify=True),
@@ -1495,6 +1440,13 @@ class Overlay(QtWidgets.QWidget):
             QtCore.Qt.Key_W: self.lock_cue_ball,
             QtCore.Qt.Key_Y: lambda: self.set_flag("hide_circles", not self.flags["hide_circles"], notify=True),
         }
+        # S = screenshot of the table (overlay hidden); Shift+S = bank line sticks to pocket
+        if k == QtCore.Qt.Key_S and not ctrl:
+            if e.modifiers() & QtCore.Qt.ShiftModifier:
+                self.set_flag("bank_snap", not self.flags["bank_snap"], notify=True)
+            elif not e.isAutoRepeat():
+                self.save_screenshot()
+            return
         if k in simple and not ctrl:
             simple[k]()
             return
@@ -1550,17 +1502,6 @@ class Overlay(QtWidgets.QWidget):
             self.toast(f"Ball radius: {self.ball_radius:.1f}px (ratio {self.ball_ratio:.4f})")
             self.update()
             return
-        if k == QtCore.Qt.Key_0:
-            self.set_angle("angle_t", 0.0)
-            self.set_angle("angle_bank", 0.0)
-            self.toast("T ball angles reset to 0")
-            return
-        if k in (QtCore.Qt.Key_Left, QtCore.Qt.Key_Right, QtCore.Qt.Key_Up, QtCore.Qt.Key_Down):
-            step = 2.0 if e.modifiers() & QtCore.Qt.ShiftModifier else 0.5
-            attr = "angle_t" if k in (QtCore.Qt.Key_Left, QtCore.Qt.Key_Right) else "angle_bank"
-            sign = 1 if k in (QtCore.Qt.Key_Right, QtCore.Qt.Key_Up) else -1
-            self.set_angle(attr, getattr(self, attr) + sign * step, notify=True)
-            return
         if k in (QtCore.Qt.Key_BracketLeft, QtCore.Qt.Key_BracketRight):
             step = 2.0 if e.modifiers() & QtCore.Qt.ShiftModifier else 0.5
             self.nudge_aim(-step if k == QtCore.Qt.Key_BracketLeft else step)
@@ -1609,28 +1550,60 @@ class Overlay(QtWidgets.QWidget):
         return QtCore.QPointF(pos.x() + (fx / dpr - half), pos.y() + (fy / dpr - half))
 
     # ---------------- Auto-target (keys O / P) -----------------
+    def _grab_table_pixmap(self, settle_ms: int = 120):
+        """Screenshot the table area (the box inside the border) with the whole overlay hidden.
+
+        Returns the QPixmap, or None if the grab failed. The overlay is made fully transparent
+        for the moment of the grab, so no lines, circles, border, grips, toasts or menus are in it.
+        """
+        r = self.table_rect
+        gp = self.mapToGlobal(QtCore.QPoint(int(r.left()), int(r.top())))
+        screen = QtGui.QGuiApplication.screenAt(gp) or self.screen()
+        old = self.windowOpacity()
+        panel_was_visible = self.panel.isVisible()
+        self.setWindowOpacity(0.0)  # hide our own lines so only the game is captured
+        QtWidgets.QApplication.processEvents()
+        QtCore.QThread.msleep(settle_ms)
+        QtWidgets.QApplication.processEvents()
+        try:
+            pix = screen.grabWindow(0, gp.x(), gp.y(), int(r.width()), int(r.height()))
+        finally:
+            self.setWindowOpacity(old)
+        del panel_was_visible  # (the settings panel is a child widget, so it is hidden with the window)
+        return None if pix.isNull() else pix
+
     def _grab_table_crop(self):
         """Screenshot the table area with the overlay hidden.
 
         Returns (rgb, dpr, (origin_x, origin_y)) where origin is the table's top-left in
         overlay coordinates, or None if the grab failed.
         """
-        r = self.table_rect
-        gp = self.mapToGlobal(QtCore.QPoint(int(r.left()), int(r.top())))
-        screen = QtGui.QGuiApplication.screenAt(gp) or self.screen()
-        old = self.windowOpacity()
-        self.setWindowOpacity(0.0)  # hide our own lines so only the game is captured
-        QtWidgets.QApplication.processEvents()
-        QtCore.QThread.msleep(120)
-        QtWidgets.QApplication.processEvents()
-        try:
-            pix = screen.grabWindow(0, gp.x(), gp.y(), int(r.width()), int(r.height()))
-        finally:
-            self.setWindowOpacity(old)
-        if pix.isNull():
+        pix = self._grab_table_pixmap()
+        if pix is None:
             return None
         dpr = pix.devicePixelRatio() or 1.0
+        r = self.table_rect
         return vision.qimage_to_rgb(pix.toImage()), dpr, (r.left(), r.top())
+
+    def save_screenshot(self):
+        """Key S: save a picture of everything inside the border, with the overlay hidden."""
+        pix = self._grab_table_pixmap()
+        if pix is None:
+            self.toast("Could not read the screen")
+            return
+        folder = Path(SIZING["screenshot_dir"])
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"table_{datetime.now():%Y%m%d_%H%M%S}.png"
+            if not pix.save(str(path), "PNG"):
+                raise OSError("could not write the PNG file")
+        except OSError as ex:
+            log.error("Screenshot failed: %s", ex)
+            self.toast("Could not save screenshot")
+            return
+        QtWidgets.QApplication.clipboard().setPixmap(pix)  # also ready to paste anywhere
+        log.info("Screenshot saved to %s", path)
+        self.toast("Screenshot saved + copied")
 
     def auto_target_ball(self):
         """Keys O / P: centre C on the cue ball and 8 on the first ball along the aim line."""
@@ -1908,7 +1881,6 @@ class Overlay(QtWidgets.QWidget):
             "last_target": self.last_target,
             "toggles": dict(self.flags),
             "visuals": {"thickness": self.line_thickness, "opacity": self.window_opacity},
-            "angles": {"t": self.angle_t, "bank": self.angle_bank},
             "ball_ratio": self.ball_ratio,
             "color": [
                 self.color_universal.red(),
@@ -1938,9 +1910,7 @@ class Overlay(QtWidgets.QWidget):
             if k in self.flags:  # ignore removed flags from older config files
                 self.flags[k] = v
         self.ball_ratio = float(cfg.get("ball_ratio", self.ball_ratio))
-        ang = cfg.get("angles", {})
-        self.angle_t = float(ang.get("t", self.angle_t))
-        self.angle_bank = float(ang.get("bank", self.angle_bank))
+        # (older config files may still hold an "angles" entry: it is simply ignored now)
         vis = cfg.get("visuals", {})
         self.line_thickness = vis.get("thickness", self.line_thickness)
         self.window_opacity = vis.get("opacity", self.window_opacity)
