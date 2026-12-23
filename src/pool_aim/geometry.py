@@ -1,4 +1,3 @@
-
 """Pure geometry helpers (no Qt) so the maths can be unit-tested."""
 
 from __future__ import annotations
@@ -47,6 +46,11 @@ def bank_segments(start: Point, direction: Point, rect: Rect, max_banks: int = 2
     cx, cy = start
     segments: list[tuple[Point, Point]] = []
     for _ in range(max(0, max_banks)):
+        # already on a rail and heading out of the table: reflect first
+        if (cx <= left + _EPS and vx < 0) or (cx >= right - _EPS and vx > 0):
+            vx = -vx
+        if (cy <= top + _EPS and vy < 0) or (cy >= bottom - _EPS and vy > 0):
+            vy = -vy
         candidates: list[tuple[float, str]] = []
         if vx > 0:
             candidates.append(((right - cx) / vx, "x"))

@@ -11,3 +11,8 @@ pf_config.json
 config.json
 .env
 .DS_Store
+
+# Ignore a folder at a specific path
+Ai
+
+
