@@ -24,7 +24,7 @@ from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-from . import __version__, config, geometry, power, vision
+from . import __version__, config, geometry, power, shot_power, vision
 from .themes import THEMES, next_theme
 
 log = logging.getLogger("pool_aim")
@@ -78,6 +78,8 @@ SIZING = {
     # Bigger values draw a larger circle that is slid back along the cue line so it still just
     # touches the T ball. Only the drawing changes: the shot maths always uses the real contact point.
     "impact_circle_scale": 1.0,
+    # True = a thin cut passes less distance to the target ball (times cos^2 of the cut angle)
+    "cut_power_loss": False,
     # Screenshot (key S / F9): folder the pictures are saved in.
     "screenshot_dir": str(Path.home() / "Desktop" / "HelloWorld" / "8pool" / "tool" / "Ai" / "TrainingData"),
     # Global screenshot hotkey (works even when the game has focus). Needs `pip install pynput`.
@@ -152,7 +154,7 @@ SHORTCUTS = [
     ("Z / F", "Power box on / off, find the power bar"),
     ("U (React shot)", "Match line to the game line"),
     (", / .", "Make the overlay balls smaller / bigger (Shift = bigger step)"),
-    ("W", "React shot: re-lock C onto the white ball"),
+    ("W", "Snap W (or C in React shot) onto the white ball"),
     ("G", "Toggle ghost ball + cut angle"),
     ("T", "Red ball-width path on / off (single, pocket, bank, React)"),
     ("N", "Pocket glow on / off (lights up by itself when the shot goes in)"),
@@ -382,6 +384,7 @@ class Overlay(QtWidgets.QWidget):
         self.p2 = QtCore.QPointF(r.right() - r.width() * 0.25, r.center().y())
         self.p3 = QtCore.QPointF(r.center().x() + r.width() * 0.1, r.top() + r.height() * 0.3)
         self.marker = QtCore.QPointF(r.center())
+        self.white = QtCore.QPointF(self.p1)  # W: the cue ball
 
     def _sync_timer(self):
         if not hasattr(self, "_timer"):
@@ -781,7 +784,10 @@ class Overlay(QtWidgets.QWidget):
         area = self.power.box()
         screen = QtGui.QGuiApplication.screenAt(area.center())
         rgb = None if screen is None else self._grab_screen(screen, area)
-        if self.power.meter.update_from(rgb) or recolor:
+        changed = self.power.meter.update_from(rgb)
+        if changed:
+            self.update()
+        if changed or recolor:
             self.power.update()
 
     def find_power_bar(self):
@@ -817,6 +823,57 @@ class Overlay(QtWidgets.QWidget):
         self.set_flag("power_box", True)
         self.toast("Power box placed")
 
+    # ---------------- Power-limited paths -----------------
+    def _travel_px(self):
+        """Roll distance in px for the current cue power, or None (power zero: full path)."""
+        p = self.power.meter.percent if self.flags["power_box"] else None
+        if p is None or p < 2:
+            return None
+        cl, _, cr, _ = self._cushion_rect()
+        return shot_power.distance(p) * (cr - cl) / shot_power.RULER
+
+    def _trim(self, segs, length):
+        out, stop = shot_power.trim([(_xy(a), _xy(b)) for a, b in segs], length, self.pocket_radius)
+        return [(_pt(a), _pt(b)) for a, b in out], None if stop is None else _pt(stop)
+
+    def _stop_at_pocket(self, segs):
+        for i, (a, b) in enumerate(segs):
+            pk = self._pocket_for(a, b, max_end_dist=self._rail_reach())
+            if pk is not None:
+                ux, uy = geometry.unit(_xy(a), _xy(b))
+                along = (pk.x() - a.x()) * ux + (pk.y() - a.y()) * uy
+                return segs[:i] + [(a, QtCore.QPointF(a.x() + ux * along, a.y() + uy * along))]
+        return segs
+
+    def _paint_stop(self, painter, pt):
+        if pt is not None:
+            self._ring(painter, pt, self.ball_radius, color=QtGui.QColor(255, 210, 0), width=3)
+
+    def _cue_to_target(self, painter, limit):
+        """Draw W -> contact with C. Returns the distance left for C (None = full path)."""
+        r = self.ball_radius
+        if dist(self.white, self.p1) <= 1.5 * r:
+            return limit  # W is on C: C is the cue ball itself
+        ux, uy = geometry.unit(_xy(self.p1), _xy(self.p2))
+        ghost = QtCore.QPointF(self.p1.x() - ux * 2 * r, self.p1.y() - uy * 2 * r)
+        vx, vy = geometry.unit(_xy(self.white), _xy(ghost))
+        cos = vx * ux + vy * uy
+        segs, stop = [(self.white, ghost)], None
+        if limit is not None:
+            segs, stop = shot_power.trim([(_xy(self.white), _xy(ghost))], limit)
+            segs = [(_pt(a), _pt(b)) for a, b in segs]
+            stop = None if stop is None else _pt(stop)
+        painter.setPen(QtGui.QPen(self._rgba(230), 2, QtCore.Qt.DashLine))
+        for a, b in segs:
+            painter.drawLine(a, b)
+        self._paint_stop(painter, stop)
+        if stop is not None or cos <= 0:  # falls short, or W cannot make this cut
+            return 0.0
+        if limit is None:
+            return None
+        left = max(0.0, limit - dist(self.white, ghost))
+        return left * cos * cos if SIZING["cut_power_loss"] else left
+
     # ---------------- React shot -----------------
     @staticmethod
     def _segment_circle_hit(a, b, c, r):
@@ -848,7 +905,8 @@ class Overlay(QtWidgets.QWidget):
         v = (dx / length, dy / length)
         rect = self._path_rect()
         start = geometry.clamp_to_rect(_xy(self.p1), rect)
-        raw = geometry.bank_segments(start, v, rect, SIZING["react_max_banks"])
+        full = self._travel_px() is None
+        raw = geometry.bank_segments(start, v, rect, SIZING["react_max_banks"] if full else 8)
 
         target = _xy(self.p3)
         cue_segs, impact = [], None
@@ -888,11 +946,11 @@ class Overlay(QtWidgets.QWidget):
 
         # Otherwise it travels to the rail and bounces.
         tstart = geometry.clamp_to_rect(target, rect)
-        segs = geometry.bank_segments(tstart, u, rect, SIZING["react_target_banks"])
+        segs = geometry.bank_segments(tstart, u, rect, SIZING["react_target_banks"] if self._travel_px() is None else 8)
         out = []
         if segs:
             out = [(_pt(target), _pt(segs[0][1]))] + [(_pt(a), _pt(b)) for a, b in segs[1:]]
-            # does the last leg run into a pocket (after a rail bounce)?
+            out = self._stop_at_pocket(out)
             last_a = out[-1][0]
             last_b = out[-1][1]
             return cue_out, impact, out, self._pocket_for(last_a, last_b, max_end_dist=self._rail_reach())
@@ -900,6 +958,23 @@ class Overlay(QtWidgets.QWidget):
 
     def _paint_react(self, painter, thick):
         cue_segs, impact, tgt_segs, pocket = self._react_geometry()
+        limit = self._travel_px()
+        if limit is not None:
+            used = sum(dist(a, b) for a, b in cue_segs)
+            cue_segs, stop = self._trim(cue_segs, limit)
+            if stop is not None:
+                impact, tgt_segs, pocket = None, [], None
+            elif impact is not None and tgt_segs:
+                left = max(0.0, limit - used)
+                if SIZING["cut_power_loss"]:
+                    a, b = cue_segs[-1]
+                    c = geometry.unit(_xy(a), _xy(b))
+                    t = geometry.unit(impact, _xy(self.p3))
+                    left *= max(0.0, c[0] * t[0] + c[1] * t[1]) ** 2
+                tgt_segs, stop = self._trim(tgt_segs, left)
+                if stop is not None:
+                    pocket = None
+            self._paint_stop(painter, stop)
         if self._red_on():
             self._paint_band(painter, cue_segs)
             band_t = list(tgt_segs)
@@ -999,6 +1074,8 @@ class Overlay(QtWidgets.QWidget):
            (or toward the long side of the line when there is no usable cue ball)
         2) otherwise the colour-based search for the game's short ball-path line
         """
+        if target_xy is not None and scene.target_dir is not None:
+            return (float(target_xy[0]), float(target_xy[1])), scene.target_dir
         if target_xy is not None:
             # a "cue" that is really the target ball itself (C already on it) is not a cue
             if cue_xy is not None and math.hypot(cue_xy[0] - target_xy[0], cue_xy[1] - target_xy[1]) <= r_px * 2.5:
@@ -1017,9 +1094,6 @@ class Overlay(QtWidgets.QWidget):
 
         With the AI finder on, T is also put on the ball the game marks as the target.
         """
-        if not self.flags["react_shot"]:
-            self.toast("Turn on React shot (E) first")
-            return
         if not vision.available():
             self.toast("Install opencv-python-headless + numpy for ball detection")
             return
@@ -1031,9 +1105,14 @@ class Overlay(QtWidgets.QWidget):
         scene, to_crop, r_px = self._read_scene(rgb, dpr, ox, oy)
         cue = scene.cue
         if scene.source != "ai" or cue is None:
-            cue = vision.find_cue_ball(rgb, scene.balls, r_px, exclude_xy=to_crop(self.p3))
+            cue = vision.find_cue_ball(rgb, scene.balls, r_px, exclude_xy=to_crop(self.p3) if self.flags["react_shot"] else None)
         if cue is None:
-            self.toast("Could not find the white ball, drag C onto it")
+            self.toast("Could not find the white ball, drag the circle onto it")
+            return
+        if not self.flags["react_shot"]:
+            self.white = self._clamp_point_to_table(QtCore.QPointF(cue[0] / dpr + ox, cue[1] / dpr + oy))
+            self.toast("W on white ball")
+            self.update()
             return
         self.p1 = self._clamp_point_to_table(QtCore.QPointF(cue[0] / dpr + ox, cue[1] / dpr + oy))
         if scene.target is not None:
@@ -1094,6 +1173,7 @@ class Overlay(QtWidgets.QWidget):
         self.p1 = self._clamp_point_to_table(self.p1)
         self.p2 = self._clamp_point_to_table(self.p2)
         self.p3 = self._clamp_point_to_table(self.p3)
+        self.white = self._clamp_point_to_table(self.white)
         self.marker = self._clamp_point_to_table(self.marker)
 
     # ---- manual resize (any side / corner on its own)
@@ -1254,7 +1334,7 @@ class Overlay(QtWidgets.QWidget):
             if dist(self.p1, end) > 1:
                 if red_on:
                     self._paint_band(painter, [(self.p1, end)])
-                if glow_on:
+                if glow_on and self._travel_px() is None:
                     pk = self._pocket_for(self.p1, end)
                     if pk is not None:
                         glows.append(pk)
@@ -1274,23 +1354,19 @@ class Overlay(QtWidgets.QWidget):
             max_banks = 3 if self.flags["double_bank"] else 2
             bank_pen = QtGui.QPen(self.color_universal, max(2, thick + 1), cap=QtCore.Qt.RoundCap)
 
-            segments = self._bank_path(vx, vy, max_banks)
-            # stop at the first pocket the ball drops into
-            for i, (a, b) in enumerate(segments):
-                pk = self._pocket_for(a, b, max_end_dist=self._rail_reach())
-                if pk is not None:
-                    # end level with the pocket, on the same straight line (angle unchanged)
-                    ux, uy = geometry.unit(_xy(a), _xy(b))
-                    along = (pk.x() - a.x()) * ux + (pk.y() - a.y()) * uy
-                    end = QtCore.QPointF(a.x() + ux * along, a.y() + uy * along)
-                    segments = segments[:i] + [(a, end)]
-                    break
+            limit = self._travel_px()
+            roll = self._cue_to_target(painter, limit)
+            segments = self._stop_at_pocket(self._bank_path(vx, vy, max_banks if roll is None else 8))
+            stop = None
+            if roll is not None:
+                segments, stop = self._trim(segments, roll) if roll > 0 else ([], None)
+            self._paint_stop(painter, stop)
 
             # Does the last leg really drop into a pocket? Then (a) the pocket glows by itself (key N) and
             # (b) the red ball-width band (key T), if on, runs all the way into it. Drawn first, the normal
             # line sits on top.
             if segments and (red_on or glow_on):
-                pk = self._pocket_for(*segments[-1], max_end_dist=self._rail_reach())
+                pk = None if stop else self._pocket_for(*segments[-1], max_end_dist=self._rail_reach())
                 band = list(segments)
                 if pk is not None:
                     if glow_on:
@@ -1323,6 +1399,8 @@ class Overlay(QtWidgets.QWidget):
         painter.setPen(QtGui.QPen(QtCore.Qt.white, 2))
         self._circle(painter, self.p1, self.ball_radius, self.ball_radius)
         self._circle(painter, self.p2, self.ball_radius, self.ball_radius)
+        if not react:
+            self._circle(painter, self.white, self.ball_radius, self.ball_radius)
         if react:
             # third circle: sits on top of the target ball
             painter.setPen(QtGui.QPen(QtCore.Qt.white, 2))
@@ -1342,6 +1420,9 @@ class Overlay(QtWidgets.QWidget):
         )
         if react:
             painter.drawText(QtCore.QRectF(self.p3.x() - 12, self.p3.y() - 12, 24, 24), QtCore.Qt.AlignCenter, "T")
+
+        if not react and dist(self.white, self.p1) > self.ball_radius:
+            painter.drawText(QtCore.QRectF(self.white.x() - 12, self.white.y() - 12, 24, 24), QtCore.Qt.AlignCenter, "W")
 
         # Grips
         if not self.locked:
@@ -1782,6 +1863,7 @@ class Overlay(QtWidgets.QWidget):
             cue = vision.find_cue_ball(rgb, balls, r_px) or vision.nearest_ball(balls, to_crop(self.p1), r_px * 2.5)
         if cue is not None:
             self.p1 = self._clamp_point_to_table(QtCore.QPointF(cue[0] / dpr + ox, cue[1] / dpr + oy))
+            self.white = QtCore.QPointF(self.p1)
 
         # The game draws a long line cue -> target ball, and a SHORT line leaving the target
         # ball that shows where it will travel. C goes on the target ball, 8 goes along that
@@ -1855,6 +1937,7 @@ class Overlay(QtWidgets.QWidget):
         if cue is None:
             self.toast("Could not find the cue ball")
             return
+        self.white = self._clamp_point_to_table(QtCore.QPointF(cue[0] / dpr + ox, cue[1] / dpr + oy))
         found = self._target_path(rgb, scene, target_xy, (cue[0], cue[1]), r_px, [(target_xy[0], target_xy[1], r_px)])
         if found is None:
             self.toast("Could not find the game's ball-path line")
@@ -1935,11 +2018,14 @@ class Overlay(QtWidgets.QWidget):
             return
 
         if left:
-            names = ("p1", "p2", "p3") if self.flags["react_shot"] else ("p1", "p2")
+            names = ("p1", "p2", "p3") if self.flags["react_shot"] else ("white", "p1", "p2")
+            if not self.flags["react_shot"] and dist(self.white, self.p1) < self.ball_radius:
+                names = ("p1", "p2", "white")
             for name in names:
                 if dist(pos, getattr(self, name)) <= max(self.handle_radius, self.ball_radius):
                     self.carrying = name
-                    self.last_target = name
+                    if name != "white":
+                        self.last_target = name
                     self.carry_offset = pos - getattr(self, name)
                     self.update()
                     return
@@ -1999,6 +2085,7 @@ class Overlay(QtWidgets.QWidget):
                 self.p1 += dp
                 self.p2 += dp
                 self.p3 += dp
+                self.white += dp
                 self.marker += dp
                 self.update()
                 return
@@ -2022,6 +2109,7 @@ class Overlay(QtWidgets.QWidget):
             "p1": [self.p1.x(), self.p1.y()],
             "p2": [self.p2.x(), self.p2.y()],
             "p3": [self.p3.x(), self.p3.y()],
+            "white": [self.white.x(), self.white.y()],
             "marker": [self.marker.x(), self.marker.y()],
             "last_target": self.last_target,
             "toggles": dict(self.flags),
@@ -2048,9 +2136,11 @@ class Overlay(QtWidgets.QWidget):
             return
         if "table_rect" in cfg:
             self.table_rect = QtCore.QRectF(*cfg["table_rect"])
-        for name in ("p1", "p2", "p3", "marker"):
+        for name in ("p1", "p2", "p3", "marker", "white"):
             if name in cfg:
                 setattr(self, name, QtCore.QPointF(*cfg[name]))
+        if "white" not in cfg:
+            self.white = QtCore.QPointF(self.p1)
         self.last_target = cfg.get("last_target", self.last_target)
         for k, v in cfg.get("toggles", {}).items():
             if k in self.flags:  # ignore removed flags from older config files

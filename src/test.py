@@ -16,13 +16,18 @@ from pathlib import Path
 import cv2
 from ultralytics import YOLO
 
-COLOURS = {  # BGR
+COLOURS = {  # BGR; keys are your model's class names, lowercased
     "cue ball": (255, 255, 255),
     "target ball": (0, 255, 0),
-    "target line": (0, 255, 255),
     "black ball": (90, 90, 90),
-    "solid ball": (0, 165, 255),
-    "stripe ball": (255, 0, 255),
+    "solid": (0, 165, 255),
+    "stripe": (255, 0, 255),
+    "ghost_ball": (200, 200, 200),
+    "object": (0, 0, 255),
+    "targeet_line_start": (0, 255, 255),
+    "targeet_line_end": (0, 255, 255),
+    "deflection_line_start": (255, 255, 0),
+    "deflection_line_end": (255, 255, 0),
 }
 
 

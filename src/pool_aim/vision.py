@@ -174,7 +174,7 @@ def find_balls(rgb, r_px, exclude=(), bounds=None, threshold=38.0):
 #  AI ball finder (YOLOv8 model trained on 8 Ball Pool screenshots)
 # ---------------------------------------------------------------------------
 # Class names exactly as they are in the trained model (compared lower-case).
-BALL_CLASSES = {"black ball", "solid ball", "stripe ball", "cue ball", "target ball"}
+BALL_CLASSES = {"black ball", "solid ball", "stripe ball", "cue ball", "target ball", "solid", "stripe"}
 
 _MODEL = None
 _MODEL_PATH = None
@@ -197,6 +197,7 @@ class Scene(NamedTuple):
     target: tuple | None  # (cx, cy, strength) the ball the game marks as the target
     source: str  # "ai" or "classic"
     target_lines: tuple = ()  # [(cx, cy, w, h)] boxes of the game's "Target line", most confident first
+    target_dir: tuple | None = None  # unit vector the target ball will travel
 
 
 def model_path():
@@ -287,6 +288,41 @@ def detect_objects(rgb, conf=0.35, imgsz=960):
     return out
 
 
+def add_guide(scene, dets, r_px):
+    """Target ball position + travel direction from the ghost ball and target line start/end."""
+
+    def best(test):
+        found = [d for d in dets if test(d.name.replace("_", " "))]
+        d = max(found, key=lambda d: d.conf, default=None)
+        return None if d is None else (d.cx, d.cy)
+
+    ghost = best(lambda n: "ghost" in n)
+    start = best(lambda n: "line start" in n and "deflect" not in n)
+    end = best(lambda n: "line end" in n and "deflect" not in n)
+    centre = scene.target[:2] if scene.target else start
+    if centre is None:
+        return scene
+
+    def unit(a, b, min_len):
+        if a is None or b is None:
+            return None
+        d = math.hypot(b[0] - a[0], b[1] - a[1])
+        return None if d < min_len else ((b[0] - a[0]) / d, (b[1] - a[1]) / d)
+
+    contact = unit(ghost, centre, r_px)  # line of centres: rough, but never backwards
+    direction = None
+    for tail in (start, centre):  # best: start -> end, then target ball -> end
+        u = unit(tail, end, r_px)
+        if u and (contact is None or u[0] * contact[0] + u[1] * contact[1] > 0):
+            direction = u
+            break
+    direction = direction or contact
+    if direction is None:
+        return scene
+    target = scene.target or (centre[0], centre[1], r_px)
+    return scene._replace(target=target, target_dir=direction)
+
+
 def scene_from_detections(dets, r_px, exclude=(), bounds=None):
     """Turn raw detections into a Scene (pure function, no model needed).
 
@@ -330,13 +366,14 @@ def scene_from_detections(dets, r_px, exclude=(), bounds=None):
 
     cues = sorted((d for d in kept if d.name == "cue ball"), key=lambda d: -d.conf)
     lines = sorted((d for d in dets if d.name == "target line"), key=lambda d: -d.conf)
-    return Scene(
+    scene = Scene(
         balls=[tup(d) for d in kept],
         cue=tup(cues[0]) if cues else None,
         target=tup(target) if target is not None and target in kept else None,
         source="ai",
         target_lines=tuple((d.cx, d.cy, d.w, d.h) for d in lines),
     )
+    return add_guide(scene, dets, r_px)
 
 
 def locate_scene(rgb, r_px, exclude=(), bounds=None, threshold=38.0, use_ai=True, conf=0.35, imgsz=960):
