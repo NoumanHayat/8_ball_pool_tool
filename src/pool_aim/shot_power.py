@@ -1,44 +1,79 @@
-"""Cue power (%) -> roll distance in ruler divisions, and path trimming. No Qt."""
+"""How far the ball rolls for a given cue power (5-bar cue), including cushion losses.
+
+Units: 32 = one table length, measured where the ball CENTRE bounces (cushion to cushion).
+
+    free roll distance   D = K * power ** 2          (power in %, no cushions)
+    at each cushion      speed across the cushion  x BOUNCE
+                         speed along the cushion   unchanged
+    so the distance left is multiplied by   1 - (1 - BOUNCE**2) * sin(angle) ** 2
+    where angle is between the incoming path and the cushion (90 = straight in).
+"""
+from __future__ import annotations
+
 import math
 
-RULER = 32  # x: divisions across the table
-# (power %, distance). Below 10 % is assumed to scale down to zero.
-TABLE = [(0, 0), (10, 6.6), (15, 15.4), (18, 23.5), (20, 27.4), (25, 36.1), (30, 41.0), (33, 43.5),
-         (35, 47.1), (40, 54.1), (45, 62.8), (50, 66.2), (52, 67.2), (55, 68.5), (60, 71.5),
-         (65, 74.5), (70, 78.1), (73, 80.8), (75, 82.6), (80, 95.5), (85, 102.8), (88, 107.3),
-         (90, 110.5), (95, 120.9), (97, 127.0), (99, 129.2)]
-# (from %, to %, start distance, per 1%)
-ROWS = [(10,15,6.6,1.78), (15,18,15.4,2.69), (18,20,23.5,1.93), (20,25,27.4,1.74),
-        (25,30,36.1,.99), (30,33,41.0,.83), (33,35,43.5,1.80), (35,40,47.1,1.39),
-        (40,45,54.1,1.74), (45,50,62.8,.69), (50,52,66.2,.49), (52,55,67.2,.43),
-        (55,60,68.5,.59), (60,65,71.5,.62), (65,70,74.5,.72), (70,73,78.1,.88),
-        (73,75,80.8,.91), (75,80,82.6,2.59), (80,85,95.5,1.45), (85,88,102.8,1.52),
-        (88,90,107.3,1.62), (90,95,110.5,2.07), (95,97,120.9,3.05), (97,99,127.0,1.08)]
+RULER = 32.0
+K = 0.056  # 5-bar cue
+KEEP_HEAD_ON = 0.29  # share of the remaining distance left after a straight-in hit
+BOUNCE = math.sqrt(KEEP_HEAD_ON)  # 0.539
 
 
-def distance(power):
-    if power >= 100:
-        return 160.6
-    if power < 10:
-        return power * 0.66
-    for p0, p1, start, rate in ROWS:
-        if power <= p1:
-            return start + (power - p0) * rate
-    return 129.2
+def distance(percent: float) -> float:
+    """Free roll distance in table units (cushion losses are applied by trim)."""
+    return K * percent * percent
 
 
-def trim(segs, length, slack=0.0):
-    """Cut [((x, y), (x, y)), ...] to `length`. Returns (segments, stop point or None)."""
-    total = sum(math.dist(a, b) for a, b in segs)
-    if length >= total - slack:
-        return list(segs), None
+def bounce_keep(a, b, c) -> float:
+    """Share of the remaining distance kept when the path goes a -> b -> c (1.0 = no bounce)."""
+    ux, uy = b[0] - a[0], b[1] - a[1]
+    wx, wy = c[0] - b[0], c[1] - b[1]
+    n = math.hypot(ux, uy)
+    if n < 1e-9:
+        return 1.0
+    ux, uy = ux / n, uy / n
+    flip_x, flip_y = ux * wx < -1e-9, uy * wy < -1e-9
+    if flip_x and flip_y:  # corner
+        sin2 = 1.0
+    elif flip_x:  # left / right cushion
+        sin2 = ux * ux
+    elif flip_y:  # top / bottom cushion
+        sin2 = uy * uy
+    else:
+        return 1.0
+    return 1.0 - (1.0 - KEEP_HEAD_ON) * sin2
+
+
+def _walk(segments, length):
+    """Returns (segments travelled, stop point or None, distance left, index of last segment)."""
     out = []
-    for a, b in segs:
-        d = math.dist(a, b)
-        if length <= d:
-            f = max(length, 0) / d if d else 0
-            end = (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
-            return out + [(a, end)], end
+    left = max(0.0, length)
+    for i, (a, b) in enumerate(segments):
+        seg = math.hypot(b[0] - a[0], b[1] - a[1])
+        if left < seg:
+            t = left / seg
+            stop = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+            out.append((a, stop))
+            return out, stop, 0.0, i
         out.append((a, b))
-        length -= d
-    return out, None
+        left -= seg
+        if i + 1 < len(segments):
+            left *= bounce_keep(a, b, segments[i + 1][1])
+    return out, None, left, len(segments) - 1
+
+
+def trim(segments, length, pocket_radius=0.0):
+    """Cut a path where the ball stops. Returns (segments, stop_point_or_None).
+
+    A ball that would stop within ``pocket_radius`` of the end of the LAST segment counts as reaching it.
+    """
+    out, stop, _, i = _walk(segments, length)
+    if stop is not None and i == len(segments) - 1:
+        end = segments[-1][1]
+        if math.hypot(end[0] - stop[0], end[1] - stop[1]) <= pocket_radius:
+            return list(segments), None
+    return out, stop
+
+
+def remaining(segments, length) -> float:
+    """Free roll distance still left at the end of ``segments``."""
+    return _walk(segments, length)[2]

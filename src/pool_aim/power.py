@@ -92,7 +92,7 @@ class PowerMeter:
     def update_from(self, rgb) -> bool:
         """Read one crop of the box. Returns True if the display needs repainting."""
         tip = None if rgb is None else find_tip(rgb)
-        new = None if tip is None else round(to_percent(tip, self.marks))
+        new = None if tip is None else round(to_percent(tip, self.marks), 2)
         changed = new != self.percent
         self.percent = new
         if new is not None and new >= 2:
@@ -185,11 +185,11 @@ class PowerMeter:
         painter.setPen(QtGui.QColor("white"))
         painter.drawText(self._find_button(), QtCore.Qt.AlignCenter, "Find")
         tab = self._tab()
-        last = "" if self.last_pull is None else f"last {self.last_pull}%"
+        last = "" if self.last_pull is None else f"last {self.last_pull:.2f}%"
         painter.drawText(tab.adjusted(0, 27, 0, 0), QtCore.Qt.AlignCenter, last)
         font.setPointSizeF(15.0)
         painter.setFont(font)
-        now = "--" if self.percent is None else f"{self.percent}%"
+        now = "--" if self.percent is None else f"{self.percent:.2f}%"
         painter.drawText(tab.adjusted(0, 0, 0, -15), QtCore.Qt.AlignCenter, now)
         painter.setPen(QtCore.Qt.NoPen)
         painter.setBrush(QtGui.QColor("white"))

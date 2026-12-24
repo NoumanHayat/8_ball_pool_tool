@@ -580,8 +580,8 @@ class Overlay(QtWidgets.QWidget):
         """Aim p2 so the line from p1 bounces off `rail` and then drops into pocket `pocket_idx`.
 
         The bank line bounces a small gap away from the table edge (see SIZING), so the
-        mirror is taken across that inset line. The pocket is mirrored across it and the
-        straight line from the cue ball to the mirror image crosses the rail at the bounce point.
+        aim point is taken across that inset line. The pocket is mirrored across it, pushed
+        further out by 1 / BOUNCE because the ball leaves the rail closer to it than it arrived.
         """
         l, t_, rt, b = self._path_rect()
         pockets = self.pocket_centers()
@@ -593,10 +593,10 @@ class Overlay(QtWidgets.QWidget):
         horizontal = rail in ("left", "right")
 
         if horizontal:
-            mirrored = QtCore.QPointF(2 * edge - pocket.x(), pocket.y())
+            mirrored = QtCore.QPointF(edge + (edge - pocket.x()) / shot_power.BOUNCE, pocket.y())
             sc, mc, pc = s.x(), mirrored.x(), pocket.x()
         else:
-            mirrored = QtCore.QPointF(pocket.x(), 2 * edge - pocket.y())
+            mirrored = QtCore.QPointF(pocket.x(), edge + (edge - pocket.y()) / shot_power.BOUNCE)
             sc, mc, pc = s.y(), mirrored.y(), pocket.y()
 
         if abs(pc - edge) < 2 * self.ball_radius + 1.0:
@@ -647,7 +647,7 @@ class Overlay(QtWidgets.QWidget):
         """Centre line: from circle 1 through circle 2, bouncing off the ball-centre rail."""
         rect = self._path_rect()
         start = geometry.clamp_to_rect(_xy(self.p1), rect)
-        segs = geometry.bank_segments(start, (vx, vy), rect, max_banks)
+        segs = geometry.bank_segments(start, (vx, vy), rect, max_banks, shot_power.BOUNCE)
         return [(_pt(p), _pt(q)) for p, q in segs]
 
     def _side_bank_paths(self, vx, vy, max_banks):
@@ -659,7 +659,7 @@ class Overlay(QtWidgets.QWidget):
         for sign in (-1, 1):
             start = (self.p1.x() + px * off * sign, self.p1.y() + py * off * sign)
             start = geometry.clamp_to_rect(start, rect)
-            segs = geometry.bank_segments(start, (vx, vy), rect, max_banks)
+            segs = geometry.bank_segments(start, (vx, vy), rect, max_banks, shot_power.BOUNCE)
             paths.append([(_pt(p), _pt(q)) for p, q in segs])
         return paths
 
@@ -829,7 +829,7 @@ class Overlay(QtWidgets.QWidget):
         p = self.power.meter.percent if self.flags["power_box"] else None
         if p is None or p < 2:
             return None
-        cl, _, cr, _ = self._cushion_rect()
+        cl, _, cr, _ = self._path_rect()  # 32 units = the ball centre's trip from cushion to cushion
         return shot_power.distance(p) * (cr - cl) / shot_power.RULER
 
     def _trim(self, segs, length):
@@ -906,7 +906,7 @@ class Overlay(QtWidgets.QWidget):
         rect = self._path_rect()
         start = geometry.clamp_to_rect(_xy(self.p1), rect)
         full = self._travel_px() is None
-        raw = geometry.bank_segments(start, v, rect, SIZING["react_max_banks"] if full else 8)
+        raw = geometry.bank_segments(start, v, rect, SIZING["react_max_banks"] if full else 8, shot_power.BOUNCE)
 
         target = _xy(self.p3)
         cue_segs, impact = [], None
@@ -946,7 +946,8 @@ class Overlay(QtWidgets.QWidget):
 
         # Otherwise it travels to the rail and bounces.
         tstart = geometry.clamp_to_rect(target, rect)
-        segs = geometry.bank_segments(tstart, u, rect, SIZING["react_target_banks"] if self._travel_px() is None else 8)
+        banks = SIZING["react_target_banks"] if self._travel_px() is None else 8
+        segs = geometry.bank_segments(tstart, u, rect, banks, shot_power.BOUNCE)
         out = []
         if segs:
             out = [(_pt(target), _pt(segs[0][1]))] + [(_pt(a), _pt(b)) for a, b in segs[1:]]
@@ -960,12 +961,12 @@ class Overlay(QtWidgets.QWidget):
         cue_segs, impact, tgt_segs, pocket = self._react_geometry()
         limit = self._travel_px()
         if limit is not None:
-            used = sum(dist(a, b) for a, b in cue_segs)
+            left_at_end = shot_power.remaining([(_xy(a), _xy(b)) for a, b in cue_segs], limit)
             cue_segs, stop = self._trim(cue_segs, limit)
             if stop is not None:
                 impact, tgt_segs, pocket = None, [], None
             elif impact is not None and tgt_segs:
-                left = max(0.0, limit - used)
+                left = left_at_end
                 if SIZING["cut_power_loss"]:
                     a, b = cue_segs[-1]
                     c = geometry.unit(_xy(a), _xy(b))

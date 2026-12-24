@@ -33,11 +33,14 @@ def clamp_to_rect(pt: Point, rect: Rect) -> Point:
     return (min(max(pt[0], left), right), min(max(pt[1], top), bottom))
 
 
-def bank_segments(start: Point, direction: Point, rect: Rect, max_banks: int = 2) -> list[tuple[Point, Point]]:
+def bank_segments(
+    start: Point, direction: Point, rect: Rect, max_banks: int = 2, bounce: float = 1.0
+) -> list[tuple[Point, Point]]:
     """Trace a ray from ``start`` bouncing off the rails of ``rect``.
 
     ``direction`` need not be normalised but must be finite and non-zero.
-    Returns one ``(from, to)`` segment per rail hit.
+    Returns one ``(from, to)`` segment per rail hit. ``bounce`` is the share of the speed ACROSS the rail that
+    survives a hit (1.0 = mirror reflection; less than 1 makes the ball leave closer to the rail).
     """
     vx, vy = direction
     if not (math.isfinite(vx) and math.isfinite(vy)) or (vx == 0 and vy == 0):
@@ -67,9 +70,9 @@ def bank_segments(start: Point, direction: Point, rect: Rect, max_banks: int = 2
         hit = (cx + vx * t, cy + vy * t)
         segments.append(((cx, cy), hit))
         if axis == "x":
-            vx = -vx
+            vx = -vx * bounce
         else:
-            vy = -vy
+            vy = -vy * bounce
         cx, cy = hit
     return segments
 

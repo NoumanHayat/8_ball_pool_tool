@@ -1,0 +1,75 @@
+POOL AIM - FORMULAS AND DATA          (last updated 24 Dec 2026)
+
+UNITS
+  32 units = one table length, where the ball centre bounces (cushion to cushion)
+  power    = the % shown by the power box
+  angle    = between the ball's path and the cushion (90 = straight in)
+
+5-BAR CUE
+  1. Free roll distance      D = 0.056 x power^2
+  2. Go to the first cushion and subtract that distance from D
+  3. At the cushion, multiply what is left by   1 - 0.71 x sin(angle)^2
+  4. Repeat until the ball stops
+
+  Speed across the cushion kept : 0.539  (= square root of 0.29)
+  Speed along the cushion kept  : 1.00
+  Angle leaving the cushion     : tan(out) = 0.539 x tan(in)
+
+  angle in     90    75    60    45    30    15
+  angle out    90    64    43    28    17     8
+  dist. kept  0.29  0.34  0.47  0.65  0.82  0.95
+
+  Aim a bank at a pocket: mirror the pocket across the cushion, but put the
+  mirror point 1.86 times (1 / 0.539) as far behind the cushion as the pocket
+  is in front of it.
+
+  Straight shot to a target T (cushions at 32 and 64):
+    T up to 32 :  D = T
+    T 32 to 64 :  D = 32 + (T - 32) / 0.29
+    power = square root of (D / 0.056)
+
+10-BAR CUE
+  D = 0.07 x power^2, straight hit keeps 0.28.
+  Fits 10% to 75%. At 80% it predicts 87 but the table says 95.5.
+  Angles not tested with this cue.
+
+LIMITS
+  - The angle rule comes from 5 shots, all between 49.59% and 51.23%.
+  - Below about 12% the formula reads high by up to 0.8 units.
+  - 5-bar straight data stops at 55.83%.
+  - Side spin was not tested.
+
+DATA: 5-BAR, STRAIGHT SHOTS   (x = 32)
+  power    result        power    result
+  5.25     1.25          34.45    x+10    = 42
+  7        2             36.61    x+11.66 = 43.66
+  8.5      3.5           39       x+14.5  = 46.5
+  11.38    6.66          42.74    x+19.5  = 51.5
+  12.5     8.5           43.64    x+20.66 = 52.66
+  14.80    12            45.26    x+24    = 56
+  15.16    12.60         46.34    x+26.5  = 58.5
+  18       18            48.69    x+31    = 63
+  19.5     21.5          50       2x      = 64
+  22.37    29.10         52.77    2x+1    = 65
+  24       x+0.3 = 32.3  53.188   2x+1.66 = 65.66
+  26.88    x+3.5 = 35.5  55.22    2x+2    = 66
+  28       x+4   = 36    55.83    2x+2.33 = 66.33
+  30.84    x+5.5 = 37.5
+  32       x+6.5 = 38.5
+
+DATA: 5-BAR, VIDEO SHOTS (23 Dec; speeds matched to videos in recording order)
+  video     power   angles at hits   measured   formula
+  23:33:09  49.59   64, 43           53.9       55.8
+  23:33:58  50.85   90, 89           64.6       64.8
+  23:34:32  51.23   27, 76, 61       42.7       43.4
+  23:35:04  50.66   86, 82           47.5       47.9
+  23:35:41  50.66   6, 87            64.8       64.5
+
+SCREEN POSITIONS IN THOSE VIDEOS (1792 x 828, ball centre, pixels)
+  Cushion bounce box: left 381, top 206, right 1400, bottom 701
+  video     start        first aim point   stop
+  23:33:09  900,201      1412,450          425,382
+  23:33:58  380,450      1412,455          396,463
+  23:34:32  1264,702     1404,413          906,558
+  23:35:04  934,702      1412,668          422,508
+  23:35:41  1410,662     1022,700          1406,579
