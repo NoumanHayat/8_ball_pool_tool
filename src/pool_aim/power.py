@@ -1,7 +1,7 @@
 """Power box: a movable box over the game's power bar that shows how far the cue is pulled.
 
 It looks for the white cue tip (with the dark band under it) inside the box and converts its
-height into 0-100 %. Nothing is ever drawn inside the box, so the overlay does not spoil its
+height into a percentage. The screen shows 0-100 %; internally it goes to 101.3 for the path. Nothing is ever drawn inside the box, so the overlay does not spoil its
 own reading and the game's bar stays visible.
 """
 from __future__ import annotations
@@ -40,8 +40,24 @@ def find_tip(rgb):
 
 
 def to_percent(frac, marks):
-    """Straight-line steps between the 0 %, 50 % and 100 % marks."""
+    """Straight-line steps between the 0 %, 50 % and 100 % marks.
+
+    The cue can be pulled a little past the 100 mark, and the ball goes further when it is,
+    so readings there carry on above 100 (up to 101.3) with the 50-100 slope.
+    """
+    if frac > marks[2]:
+        return float(min(100.0 + (frac - marks[2]) * 50.0 / (marks[2] - marks[1]), 101.3))
     return float(np.interp(frac, marks, PERCENTS))
+
+
+FULL_PULL = 100.88  # model percent measured with the cue pulled all the way
+
+
+def shown(percent):
+    """Number to display: full pull reads 100. The path still uses the unscaled ``percent``."""
+    if percent <= 50:
+        return percent
+    return min(100.0, 50.0 + (percent - 50.0) * 50.0 / (FULL_PULL - 50.0))
 
 
 def find_bar(rgb):
@@ -185,11 +201,11 @@ class PowerMeter:
         painter.setPen(QtGui.QColor("white"))
         painter.drawText(self._find_button(), QtCore.Qt.AlignCenter, "Find")
         tab = self._tab()
-        last = "" if self.last_pull is None else f"last {self.last_pull:.2f}%"
+        last = "" if self.last_pull is None else f"last {shown(self.last_pull):.2f}%"
         painter.drawText(tab.adjusted(0, 27, 0, 0), QtCore.Qt.AlignCenter, last)
         font.setPointSizeF(15.0)
         painter.setFont(font)
-        now = "--" if self.percent is None else f"{self.percent:.2f}%"
+        now = "--" if self.percent is None else f"{shown(self.percent):.2f}%"
         painter.drawText(tab.adjusted(0, 0, 0, -15), QtCore.Qt.AlignCenter, now)
         painter.setPen(QtCore.Qt.NoPen)
         painter.setBrush(QtGui.QColor("white"))

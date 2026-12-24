@@ -24,7 +24,7 @@ from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-from . import __version__, config, geometry, power, shot_power, vision
+from . import __version__, config, geometry, power, shot_power, table_finder, vision
 from .themes import THEMES, next_theme
 
 log = logging.getLogger("pool_aim")
@@ -151,7 +151,8 @@ SHORTCUTS = [
     ("E", "React shot: C on cue ball, A sets angle, T on target ball"),
     ("Y", "Hide / show all circles"),
     ("V", "Centre ruler on / off"),
-    ("Z / F", "Power box on / off, find the power bar"),
+    ("Z", "Power box on / off"),
+    ("F", "Auto-fit the table and the power box"),
     ("U (React shot)", "Match line to the game line"),
     (", / .", "Make the overlay balls smaller / bigger (Shift = bigger step)"),
     ("W", "Snap W (or C in React shot) onto the white ball"),
@@ -485,6 +486,7 @@ class Overlay(QtWidgets.QWidget):
                 ("Auto-target (P)", self.auto_target_ball),
                 ("Lock C on white (W)", self.lock_cue_ball),
                 ("Screenshot (S / F9)", self.save_screenshot),
+                ("Auto-fit (F)", self.auto_fit),
                 ("Reset (R)", self.reset_all),
                 ("Save", self.save_config),
                 ("Load", self.load_config),
@@ -790,38 +792,101 @@ class Overlay(QtWidgets.QWidget):
         if changed or recolor:
             self.power.update()
 
-    def find_power_bar(self):
-        """Key F / Find button: put the box on the power bar (do not pull the cue while doing this)."""
-        if not vision.available():
-            self.toast("Install opencv-python-headless + numpy first")
-            return
+    def _find_on_screens(self, finders):
+        """Hide the overlay and search every monitor. ``finders`` maps a name to a function(rgb) -> box or None.
+
+        Returns {name: (x, y, w, h)} in screen coordinates for whatever was found.
+        """
         windows = (self, self.power)
         old = [w.windowOpacity() for w in windows]
         for w in windows:
             w.setWindowOpacity(0.0)  # so only the game is captured
         QtWidgets.QApplication.processEvents()
         QtCore.QThread.msleep(120)
-        found = None
+        found = {}
         try:
             for screen in QtGui.QGuiApplication.screens():  # search every monitor
                 area = screen.geometry()
                 rgb = self._grab_screen(screen, area)
-                hit = None if rgb is None else power.find_bar(rgb)
-                if hit is not None:
-                    scale = rgb.shape[1] / area.width()
-                    x, y, w, h = (v / scale for v in hit)
-                    found = (area.x() + x, area.y() + y, w, h)
+                if rgb is None:
+                    continue
+                scale = rgb.shape[1] / area.width()
+                for name, finder in finders.items():
+                    hit = None if name in found else finder(rgb)
+                    if hit is not None:
+                        x, y, w, h = (v / scale for v in hit)
+                        found[name] = (area.x() + x, area.y() + y, w, h)
+                if len(found) == len(finders):
                     break
         finally:
             for window, opacity in zip(windows, old):
                 window.setWindowOpacity(opacity)
-        if found is None:
-            self.toast("Power bar not found: drag the box onto it")
-            return
-        self.power.place(*found)
+        return found
+
+    def _place_power_box(self, box):
+        self.power.place(*box)
         self.power.meter.marks = list(power.DEFAULT_MARKS)
         self.set_flag("power_box", True)
+
+    def find_power_bar(self):
+        """Find button: put the box on the power bar (do not pull the cue while doing this)."""
+        if not vision.available():
+            self.toast("Install opencv-python-headless + numpy first")
+            return
+        found = self._find_on_screens({"power": power.find_bar})
+        if "power" not in found:
+            self.toast("Power bar not found: drag the box onto it")
+            return
+        self._place_power_box(found["power"])
         self.toast("Power box placed")
+
+    def _fit_table_to(self, box) -> bool:
+        """Move the table box onto a cushion rectangle given as (x, y, w, h) in screen coordinates."""
+        origin = self.mapToGlobal(QtCore.QPoint(0, 0))
+        x, y, w, h = box
+        inset = SIZING["cushion_inset"]
+        rect = QtCore.QRectF(x - origin.x() - inset, y - origin.y() - inset, w + 2 * inset, h + 2 * inset)
+        # only the playing area has to be on the overlay, the pocket margin may stick out a little
+        cushion = QtCore.QRectF(x - origin.x(), y - origin.y(), w, h)
+        if not QtCore.QRectF(0, 0, self.width(), self.height()).contains(cushion):
+            return False
+        self.table_rect = rect
+        self._keep_points_inside()  # balls stay where they are on screen
+        self.update()
+        return True
+
+    def auto_fit(self):
+        """Key F: fit the table box to the game and put the power box on the power bar.
+
+        A locked table (Enter) is left alone. Do not pull the cue while doing this.
+        """
+        if not vision.available():
+            self.toast("Install opencv-python-headless + numpy first")
+            return
+
+        def table(rgb):
+            r = table_finder.find_table(rgb)
+            return None if r is None else (r[0], r[1], r[2] - r[0], r[3] - r[1])
+
+        finders = {"power": power.find_bar}
+        if not self.locked:
+            finders["table"] = table
+        found = self._find_on_screens(finders)
+
+        if self.locked:
+            self.toast("Table is locked: press Enter to unlock it")
+        elif "table" not in found:
+            self.toast("Table not found: size it by hand")
+        elif self._fit_table_to(found["table"]):
+            self.toast("Table fitted")
+        else:
+            self.toast("Table is outside the overlay: press F11, then F")
+
+        if "power" in found:
+            self._place_power_box(found["power"])
+            self.toast("Power box placed")
+        else:
+            self.toast("Power bar not found: drag the box onto it")
 
     # ---------------- Power-limited paths -----------------
     def _travel_px(self):
@@ -829,8 +894,20 @@ class Overlay(QtWidgets.QWidget):
         p = self.power.meter.percent if self.flags["power_box"] else None
         if p is None or p < 2:
             return None
-        cl, _, cr, _ = self._path_rect()  # 32 units = the ball centre's trip from cushion to cushion
+        cl, _, cr, _ = self._cushion_rect()  # 32 units = cushion to cushion (the ruler)
         return shot_power.distance(p) * (cr - cl) / shot_power.RULER
+
+    def _predict(self, start, direction, length):
+        """Curved path for a ball with ``length`` px of free roll. See shot_power.predict."""
+        cl, _, cr, _ = self._cushion_rect()
+        rect = self._path_rect()
+        segs, speeds, bounces, pocket = shot_power.predict(
+            geometry.clamp_to_rect(_xy(start), rect), direction, length, rect, (cr - cl) / shot_power.RULER,
+            geometry.pocket_centers(self._cushion_rect()), self.pocket_radius + 0.5 * self.ball_radius,
+        )
+        stop = None if pocket is not None or not segs else _pt(segs[-1][1])
+        pk = None if pocket is None else self.pocket_centers()[pocket]
+        return [(_pt(a), _pt(b)) for a, b in segs], speeds, bounces, stop, pk
 
     def _trim(self, segs, length):
         out, stop = shot_power.trim([(_xy(a), _xy(b)) for a, b in segs], length, self.pocket_radius)
@@ -871,7 +948,18 @@ class Overlay(QtWidgets.QWidget):
             return 0.0
         if limit is None:
             return None
-        left = max(0.0, limit - dist(self.white, ghost))
+        # speed left when the cue ball reaches the object ball (it slows faster while sliding)
+        path, speeds, _, _, _ = self._predict(self.white, (vx, vy), limit)
+        travelled, need, v_hit = 0.0, dist(self.white, ghost), 0.0
+        for (a, b), (v0, v1) in zip(path, speeds):
+            seg = dist(a, b)
+            if travelled + seg >= need and seg > 0:
+                t = (need - travelled) / seg
+                v_hit = math.sqrt(max(0.0, v0 * v0 + (v1 * v1 - v0 * v0) * t))
+                break
+            travelled += seg
+        cl, _, cr, _ = self._cushion_rect()
+        left = v_hit * v_hit * (cr - cl) / shot_power.RULER
         return left * cos * cos if SIZING["cut_power_loss"] else left
 
     # ---------------- React shot -----------------
@@ -898,6 +986,7 @@ class Overlay(QtWidgets.QWidget):
         ball touches the target ball (T). The target ball then leaves along the line from
         the cue ball's centre at impact through its own centre.
         """
+        self._react_bounces, self._react_stop = None, None
         dx, dy = self.p2.x() - self.p1.x(), self.p2.y() - self.p1.y()
         length = math.hypot(dx, dy)
         if length < 1e-6:
@@ -905,16 +994,26 @@ class Overlay(QtWidgets.QWidget):
         v = (dx / length, dy / length)
         rect = self._path_rect()
         start = geometry.clamp_to_rect(_xy(self.p1), rect)
-        full = self._travel_px() is None
-        raw = geometry.bank_segments(start, v, rect, SIZING["react_max_banks"] if full else 8, shot_power.BOUNCE)
+        limit = self._travel_px()
+        cue_speeds = []
+        if limit is None:
+            raw = geometry.bank_segments(start, v, rect, SIZING["react_max_banks"], shot_power.BOUNCE)
+        else:
+            path, cue_speeds, bounces, stop, _ = self._predict(self.p1, v, limit)
+            raw = [(_xy(a), _xy(b)) for a, b in path]
+            self._react_bounces, self._react_stop = bounces, stop
 
         target = _xy(self.p3)
-        cue_segs, impact = [], None
-        for a, b in raw:
+        cue_segs, impact, v_hit = [], None, 0.0
+        for i, (a, b) in enumerate(raw):
             t = self._segment_circle_hit(a, b, target, 2 * self.ball_radius)
             if t is not None:
                 impact = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
                 cue_segs.append((a, impact))
+                if cue_speeds:
+                    v0, v1 = cue_speeds[i]
+                    v_hit = math.sqrt(max(0.0, v0 * v0 + (v1 * v1 - v0 * v0) * t))
+                self._react_stop = None
                 break
             cue_segs.append((a, b))
         cue_out = [(_pt(a), _pt(b)) for a, b in cue_segs]
@@ -925,6 +1024,19 @@ class Overlay(QtWidgets.QWidget):
         if u == (0.0, 0.0):
             return cue_out, impact, [], None
 
+        if limit is not None:
+            # the target leaves sliding, with the cue ball's speed at impact (collision not yet measured)
+            if SIZING["cut_power_loss"]:
+                a, b = cue_segs[-1]
+                c = geometry.unit(a, b)
+                v_hit *= max(0.0, c[0] * u[0] + c[1] * u[1])
+            cl, _, cr, _ = self._cushion_rect()
+            out, _, self._react_target_bounces, self._react_stop, pk = self._predict(
+                self.p3, u, v_hit * v_hit * (cr - cl) / shot_power.RULER
+            )
+            return cue_out, impact, out, pk
+
+        self._react_target_bounces = None
         # Does the target ball go straight into a pocket?
         tol = self.pocket_radius * SIZING["react_pocket_tol"]
         best = None
@@ -946,7 +1058,7 @@ class Overlay(QtWidgets.QWidget):
 
         # Otherwise it travels to the rail and bounces.
         tstart = geometry.clamp_to_rect(target, rect)
-        banks = SIZING["react_target_banks"] if self._travel_px() is None else 8
+        banks = SIZING["react_target_banks"]
         segs = geometry.bank_segments(tstart, u, rect, banks, shot_power.BOUNCE)
         out = []
         if segs:
@@ -959,23 +1071,8 @@ class Overlay(QtWidgets.QWidget):
 
     def _paint_react(self, painter, thick):
         cue_segs, impact, tgt_segs, pocket = self._react_geometry()
-        limit = self._travel_px()
-        if limit is not None:
-            left_at_end = shot_power.remaining([(_xy(a), _xy(b)) for a, b in cue_segs], limit)
-            cue_segs, stop = self._trim(cue_segs, limit)
-            if stop is not None:
-                impact, tgt_segs, pocket = None, [], None
-            elif impact is not None and tgt_segs:
-                left = left_at_end
-                if SIZING["cut_power_loss"]:
-                    a, b = cue_segs[-1]
-                    c = geometry.unit(_xy(a), _xy(b))
-                    t = geometry.unit(impact, _xy(self.p3))
-                    left *= max(0.0, c[0] * t[0] + c[1] * t[1]) ** 2
-                tgt_segs, stop = self._trim(tgt_segs, left)
-                if stop is not None:
-                    pocket = None
-            self._paint_stop(painter, stop)
+        if self._travel_px() is not None:
+            self._paint_stop(painter, self._react_stop)
         if self._red_on():
             self._paint_band(painter, cue_segs)
             band_t = list(tgt_segs)
@@ -985,8 +1082,8 @@ class Overlay(QtWidgets.QWidget):
             self._draw_shadow_line(painter, s, e2, narrow=True)
             painter.setPen(bank_pen)
             painter.drawLine(s, e2)
-            self._draw_flow(painter, s, e2, speed=60 + 10 * i)
-            if i < len(cue_segs) - 1:
+            self._draw_flow(painter, s, e2, speed=60 + 10 * min(i, 4))
+            if i < len(cue_segs) - 1 and (self._react_bounces is None or i in self._react_bounces):
                 painter.setBrush(self._rgba(200))
                 painter.setPen(QtCore.Qt.NoPen)
                 self._circle(painter, e2, 2.5, 2.5)
@@ -1160,7 +1257,7 @@ class Overlay(QtWidgets.QWidget):
 
     def _bounce_gap(self) -> float:
         """Distance (px) between the table edge and the line where bank shots bounce."""
-        return self.ball_radius
+        return self.ball_radius*1
 
     def _path_rect(self) -> geometry.Rect:
         l, t, r, b = self._cushion_rect()
@@ -1357,17 +1454,23 @@ class Overlay(QtWidgets.QWidget):
 
             limit = self._travel_px()
             roll = self._cue_to_target(painter, limit)
-            segments = self._stop_at_pocket(self._bank_path(vx, vy, max_banks if roll is None else 8))
-            stop = None
-            if roll is not None:
-                segments, stop = self._trim(segments, roll) if roll > 0 else ([], None)
+            stop, potted, bounces = None, None, None
+            if roll is None:  # no power reading: straight geometric lines
+                segments = self._stop_at_pocket(self._bank_path(vx, vy, max_banks))
+            elif roll > 0:
+                segments, _, bounces, stop, potted = self._predict(self.p1, (vx, vy), roll)
+            else:
+                segments = []
             self._paint_stop(painter, stop)
 
             # Does the last leg really drop into a pocket? Then (a) the pocket glows by itself (key N) and
             # (b) the red ball-width band (key T), if on, runs all the way into it. Drawn first, the normal
             # line sits on top.
             if segments and (red_on or glow_on):
-                pk = None if stop else self._pocket_for(*segments[-1], max_end_dist=self._rail_reach())
+                if roll is None:
+                    pk = self._pocket_for(*segments[-1], max_end_dist=self._rail_reach())
+                else:
+                    pk = potted
                 band = list(segments)
                 if pk is not None:
                     if glow_on:
@@ -1380,8 +1483,8 @@ class Overlay(QtWidgets.QWidget):
                 self._draw_shadow_line(painter, s, e2, narrow=True)
                 painter.setPen(bank_pen)
                 painter.drawLine(s, e2)
-                self._draw_flow(painter, s, e2, speed=60 + 10 * i)
-                if i < len(segments) - 1:
+                self._draw_flow(painter, s, e2, speed=60 + 10 * min(i, 4))
+                if i < len(segments) - 1 and (bounces is None or i in bounces):
                     # rail impact marker
                     painter.setBrush(self._rgba(200))
                     painter.setPen(QtCore.Qt.NoPen)
@@ -1606,7 +1709,7 @@ class Overlay(QtWidgets.QWidget):
         simple = {
             QtCore.Qt.Key_O: self.auto_target_ball,
             QtCore.Qt.Key_Z: lambda: self.set_flag("power_box", not self.flags["power_box"], notify=True),
-            QtCore.Qt.Key_F: self.find_power_bar,
+            QtCore.Qt.Key_F: self.auto_fit,
             QtCore.Qt.Key_F2: self._toggle_panel,
             QtCore.Qt.Key_X: self.swap_balls,
             QtCore.Qt.Key_P: self.auto_target_ball,
