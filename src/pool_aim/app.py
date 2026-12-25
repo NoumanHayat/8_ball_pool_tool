@@ -24,7 +24,7 @@ from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-from . import __version__, config, geometry, power, shot_power, table_finder, vision
+from . import __version__, config, geometry, power, shot_power, table_finder, table_shape, vision
 from .themes import THEMES, next_theme
 
 log = logging.getLogger("pool_aim")
@@ -1389,17 +1389,14 @@ class Overlay(QtWidgets.QWidget):
         glow_on = self._glow_on()
         glows: list[QtCore.QPointF] = []  # pockets the line really drops into (drawn on top of the lines)
 
-        # Table outline: playable rectangle with a round bump at every pocket
-        cl, ct, cr, cb = self._cushion_rect()
-        body = QtGui.QPainterPath()
-        body.addRect(QtCore.QRectF(QtCore.QPointF(cl, ct), QtCore.QPointF(cr, cb)))
-        bumps = QtGui.QPainterPath()
-        for c in self.pocket_centers():
-            bumps.addEllipse(c, self.pocket_radius, self.pocket_radius)
-        outline = body.united(bumps)
+        # Table outline: cushions with angled jaws; only the circles are pockets
         painter.setPen(self.border_pen)
         painter.setBrush(QtCore.Qt.NoBrush)
-        painter.drawPath(outline.simplified())
+        cushion = self._cushion_rect()
+        for chain in table_shape.cushions(cushion):
+            painter.drawPolyline(QtGui.QPolygonF([_pt(q) for q in chain]))
+        for x, y, radius in table_shape.pockets(cushion):
+            painter.drawEllipse(QtCore.QPointF(x, y), radius, radius)
 
         # Drawn early so the aim lines and circles stay on top of it
         if self.flags["ruler"]:
