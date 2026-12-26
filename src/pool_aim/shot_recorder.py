@@ -246,7 +246,7 @@ def save_record(rec, folder=FOLDER):
     rec["set"] = "validation" if (count_records(folder) + 1) % 5 == 0 else "training"
     (folder / f"{name}.json").write_text(json.dumps(rec, indent=1))
     path = folder / "bounces.csv"
-    head = ["id", "set", "power", "hit_no", "rail", "hit_x", "hit_y", "speed_in", "speed_out",
+    head = ["id", "set", "power", "power_raw", "hit_no", "rail", "hit_x", "hit_y", "speed_in", "speed_out",
             "speed_ratio", "angle_in", "angle_out", "points_in", "points_out", "near_pocket"]
     new = not path.exists()
     with path.open("a", newline="") as fh:
@@ -254,7 +254,8 @@ def save_record(rec, folder=FOLDER):
         if new:
             w.writeheader()
         for i, hit in enumerate(rec["bounces"], 1):
-            w.writerow({**hit, "id": name, "set": rec["set"], "power": rec.get("power"), "hit_no": i})
+            w.writerow({**hit, "id": name, "set": rec["set"], "power": rec.get("power"),
+                        "power_raw": rec.get("power_raw"), "hit_no": i})
 
 
 # ---------------- the live recorder ----------------

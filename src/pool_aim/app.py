@@ -28,6 +28,11 @@ from . import __version__, config, geometry, power, shot_power, table_finder, ta
 from .shot_recorder import ShotRecorder
 from .themes import THEMES, next_theme
 
+try:  # Box2D is optional: without it the overlay keeps using shot_power
+    from . import trajectory_box2d
+except ImportError:
+    trajectory_box2d = None
+
 log = logging.getLogger("pool_aim")
 
 # =====================================================================
@@ -231,6 +236,47 @@ def _pix_is_blank(pix: QtGui.QPixmap) -> bool:
     return True
 
 
+class PowerHold:
+    """Decides which power the prediction lines use.
+
+    * Cue not pulled (below 1 %): full power (shown as 100 %).
+    * After the shot the power box disappears: the last power stays until the box is back.
+    * The cue springing back on release is ignored.
+    """
+
+    REST_DELAY = 1.5  # seconds at below 1 % with the box still visible before going back to full power
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.value = None  # None = no reading yet
+        self._last = None
+        self._rest_since = None
+        self._gone = False
+
+    def feed(self, percent, now):
+        """One reading (None = box not visible). Returns True if ``value`` changed."""
+        old = self.value
+        if percent is None:  # shot running: keep the lines as they are
+            self._gone, self._last, self._rest_since = True, None, None
+            return False
+        if self._gone:  # the box is back: a new turn
+            self._gone, self.value = False, None
+        if percent < 1.0:
+            if self._rest_since is None:
+                self._rest_since = now
+            if self.value is None or now - self._rest_since >= self.REST_DELAY:
+                self.value = power.FULL_PULL
+        else:
+            self._rest_since = None
+            steady = self._last is not None and abs(percent - self._last) < 0.5
+            # follow a harder pull at once; follow a lower one only when the cue has stopped moving
+            if self.value is None or self.value == power.FULL_PULL or percent >= self.value or steady:
+                self.value = percent
+        self._last = percent
+        return self.value != old
+
 class Grip:
     def __init__(self, pos_getter, pos_setter):
         self.pos_getter = pos_getter
@@ -375,6 +421,7 @@ class Overlay(QtWidgets.QWidget):
         self._sync_timer()
         self.resize(1200, 800)
 
+        self._hold = PowerHold()
         self._power_timer = QtCore.QTimer(self)
         self._power_timer.setInterval(100)
         self._power_timer.timeout.connect(self._read_power)
@@ -853,6 +900,16 @@ class Overlay(QtWidgets.QWidget):
         return vision.qimage_to_rgb(pix.toImage())
 
     def _read_power(self):
+        self._sample_power()
+        meter = self.power.meter
+        visible = self.flags["power_box"] and self.power.isVisible()
+        if not self.flags["power_box"]:
+            self._hold.reset()
+            self.update()
+        elif self._hold.feed(meter.percent if visible else None, time.monotonic()):
+            self.update()
+
+    def _sample_power(self):
         if self.power.isVisible() != bool(self.flags["power_box"]):
             self.power.setVisible(bool(self.flags["power_box"]))
             self.power.raise_()
@@ -864,8 +921,6 @@ class Overlay(QtWidgets.QWidget):
         screen = QtGui.QGuiApplication.screenAt(area.center())
         rgb = None if screen is None else self._grab_screen(screen, area)
         changed = self.power.meter.update_from(rgb)
-        if changed:
-            self.update()
         if changed or recolor:
             self.power.update()
 
@@ -968,8 +1023,8 @@ class Overlay(QtWidgets.QWidget):
     # ---------------- Power-limited paths -----------------
     def _travel_px(self):
         """Roll distance in px for the current cue power, or None (power zero: full path)."""
-        p = self.power.meter.percent if self.flags["power_box"] else None
-        if p is None or p < 2:
+        p = self._hold.value if self.flags["power_box"] else None
+        if p is None:
             return None
         cl, _, cr, _ = self._cushion_rect()  # 32 units = cushion to cushion (the ruler)
         return shot_power.distance(p) * (cr - cl) / shot_power.RULER
@@ -978,7 +1033,8 @@ class Overlay(QtWidgets.QWidget):
         """Curved path for a ball with ``length`` px of free roll. See shot_power.predict."""
         cl, _, cr, _ = self._cushion_rect()
         rect = self._path_rect()
-        segs, speeds, bounces, pocket = shot_power.predict(
+        engine = shot_power if trajectory_box2d is None else trajectory_box2d
+        segs, speeds, bounces, pocket = engine.predict(
             geometry.clamp_to_rect(_xy(start), rect), direction, length, rect, (cr - cl) / shot_power.RULER,
             geometry.pocket_centers(self._cushion_rect()), self.pocket_radius + 0.5 * self.ball_radius,
         )
@@ -1072,6 +1128,8 @@ class Overlay(QtWidgets.QWidget):
         rect = self._path_rect()
         start = geometry.clamp_to_rect(_xy(self.p1), rect)
         limit = self._travel_px()
+        if limit is not None and trajectory_box2d is not None:
+            return self._react_box2d(start, v, limit, rect)
         cue_speeds = []
         if limit is None:
             raw = geometry.bank_segments(start, v, rect, SIZING["react_max_banks"], shot_power.BOUNCE)
@@ -1145,6 +1203,31 @@ class Overlay(QtWidgets.QWidget):
             last_b = out[-1][1]
             return cue_out, impact, out, self._pocket_for(last_a, last_b, max_end_dist=self._rail_reach())
         return cue_out, impact, out, None
+
+    def _react_box2d(self, start, v, limit, rect):
+        """React shot with both balls in Box2D. Same return value as _react_geometry."""
+        cl, _, cr, _ = self._cushion_rect()
+        res = trajectory_box2d.predict_react(
+            start, v, limit, geometry.clamp_to_rect(_xy(self.p3), rect), rect, (cr - cl) / shot_power.RULER,
+            geometry.pocket_centers(self._cushion_rect()), self.pocket_radius + 0.5 * self.ball_radius,
+        )
+        if res is None:
+            return [], None, [], None
+
+        def qt(segs):
+            return [(_pt(a), _pt(b)) for a, b in segs]
+
+        cue_segs, _, cue_hits = res["cue"]
+        after, _, after_hits = res["after"]
+        target_segs, _, target_hits = res["target"]
+        cue_out = qt(cue_segs) + qt(after)  # includes the cue ball's path after the collision
+        self._react_bounces = cue_hits | {len(cue_segs) + i for i in after_hits}
+        self._react_target_bounces = target_hits
+        main = target_segs if res["impact"] else cue_segs
+        potted = res["target_pocket"] if res["impact"] else res["cue_pocket"]
+        self._react_stop = None if potted is not None or not main else _pt(main[-1][1])
+        pk = None if res["target_pocket"] is None else self.pocket_centers()[res["target_pocket"]]
+        return cue_out, res["impact"], qt(target_segs), pk
 
     def _paint_react(self, painter, thick):
         cue_segs, impact, tgt_segs, pocket = self._react_geometry()
