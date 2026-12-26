@@ -25,6 +25,7 @@ from pathlib import Path
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import __version__, config, geometry, power, shot_power, table_finder, table_shape, vision
+from .shot_recorder import ShotRecorder
 from .themes import THEMES, next_theme
 
 log = logging.getLogger("pool_aim")
@@ -105,11 +106,11 @@ SIZING = {
 
 DEFAULT_FLAGS = {
     "lines": False,
-    "single": True,
-    "bank": True,
+    "single": False,
+    "bank": False,
     "double_bank": False,
     "three_line": False,
-    "pocket_glow": True,
+    "pocket_glow": False,
     "ghost": False,
     "hud": False,
     "animate": False,
@@ -117,9 +118,10 @@ DEFAULT_FLAGS = {
     "ball_detect": True,
     "yolo_detect": True,
     "react_shot": False,
-    "hide_circles": False,
-    "ruler": True,
+    "hide_circles": True,
+    "ruler": False,
     "power_box": True,
+    "recorder": True,
 }
 FLAG_LABELS = [
     ("lines", "Pocket lines"),
@@ -138,6 +140,7 @@ FLAG_LABELS = [
     ("hide_circles", "Hide all circles"),
     ("ruler", "Centre ruler (V)"),
     ("power_box", "Power box (Z)"),
+    ("recorder", "Shot recorder (R = record one shot)"),
 ]
 SHORTCUTS = [
     ("Enter", "Lock / unlock the table"),
@@ -264,8 +267,47 @@ class IOSSwitch(QtWidgets.QAbstractButton):
         p.drawEllipse(QtCore.QRectF(x, m, d, d))
 
 
+class PassButton(QtWidgets.QPushButton):
+    """A small separate window: it stays clickable while the overlay lets clicks through. Drag to move."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(QtCore.Qt.FramelessWindowHint | QtCore.Qt.WindowStaysOnTopHint
+                            | QtCore.Qt.Tool | QtCore.Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(QtCore.Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(QtCore.Qt.WA_MacAlwaysShowToolWindow, True)
+        self.setFixedSize(150, 34)
+        self._from = None
+        self._dragged = False
+        self.set_on(False)
+
+    def set_on(self, on):
+        self.setText("Touch game: ON" if on else "Touch game: OFF")
+        self.setStyleSheet("QPushButton{background:%s;color:white;border-radius:8px;font-weight:bold;}"
+                           % ("#1f8f4e" if on else "#2a2d38"))
+
+    def mousePressEvent(self, e):
+        self._from, self._dragged = e.globalPos() - self.pos(), False
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._from is not None:
+            new = e.globalPos() - self._from
+            if self._dragged or (new - self.pos()).manhattanLength() > 6:
+                self._dragged = True
+                self.move(new)
+
+    def mouseReleaseEvent(self, e):
+        self._from = None
+        if self._dragged:
+            self.setDown(False)
+            return
+        super().mouseReleaseEvent(e)
+
+
 class Overlay(QtWidgets.QWidget):
     # Emitted from the global-hotkey thread; handled on the Qt GUI thread.
+    clickThroughRequested = QtCore.pyqtSignal()  # F8, safe to emit from the hotkey thread
     screenshotRequested = QtCore.pyqtSignal()
 
     def __init__(self, animate: bool | None = None):
@@ -285,6 +327,8 @@ class Overlay(QtWidgets.QWidget):
         self.grip_size = SIZING["grip_size"]
         self.flags = dict(DEFAULT_FLAGS)
         self.locked = False
+        self.click_through = False
+        self.setAttribute(QtCore.Qt.WA_MacAlwaysShowToolWindow, True)  # stay visible while the game is active
         self.show_help = False
         self.line_thickness = SIZING["line_thickness"]
         self.ball_ratio = SIZING["ball_radius_ratio"]  # ball radius / table width, tune live with , and .
@@ -318,7 +362,9 @@ class Overlay(QtWidgets.QWidget):
         self.menu_button.move(40, 40)
         self.menu_button.clicked.connect(self._toggle_panel)
 
+        self.recorder = ShotRecorder(self)
         self.load_config()
+        self.recorder.set_enabled(self.flags["recorder"])
         if animate is not None:
             self.flags["animate"] = animate
         self._build_panel()
@@ -334,6 +380,12 @@ class Overlay(QtWidgets.QWidget):
         self._power_timer.timeout.connect(self._read_power)
         self._power_timer.start()
 
+        self.pass_button = PassButton()
+        self.pass_button.clicked.connect(self.toggle_click_through)
+        self.clickThroughRequested.connect(self.toggle_click_through)
+        screen = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        self.pass_button.move(screen.right() - 170, screen.top() + 10)
+
         self._setup_global_hotkey()
 
     # ---------------- Global screenshot hotkey -----------------
@@ -341,20 +393,24 @@ class Overlay(QtWidgets.QWidget):
         """Register a system-wide hotkey so the screenshot works while the game has keyboard focus."""
         self.screenshotRequested.connect(self.save_screenshot)
         key = SIZING.get("screenshot_hotkey", "")
-        if not key:
-            return
         try:
             from pynput import keyboard as pk  # pip install pynput
 
             combo = f"<{key.lower()}>" if len(key) > 1 else key.lower()  # "f9" -> "<f9>"
-            self._hotkey_handle = pk.GlobalHotKeys({combo: self.screenshotRequested.emit})
+            keys = {"r": self.recorder.toggle.emit,  # ignored while the recorder is off
+                    "<f8>": self.clickThroughRequested.emit}
+            if key:
+                keys[combo] = self.screenshotRequested.emit
+            self._hotkey_handle = pk.GlobalHotKeys(keys)
             self._hotkey_handle.start()
             log.info("Global screenshot hotkey: %s", key.upper())
         except Exception as ex:
             log.warning("Global hotkey unavailable (%s). Install with: pip install pynput", ex)
 
     def closeEvent(self, e):
+        self.recorder.set_enabled(False)
         self._power_timer.stop()
+        self.pass_button.close()
         self.power.close()
         if self._hotkey_handle is not None:
             try:
@@ -412,6 +468,8 @@ class Overlay(QtWidgets.QWidget):
                 sw.blockSignals(True)
                 sw.setChecked(value)
                 sw.blockSignals(False)
+        if name == "recorder":
+            self.recorder.set_enabled(value)
         if name == "react_shot" and value:
             # let the overlay repaint first, then lock C onto the white ball
             QtCore.QTimer.singleShot(60, self.lock_cue_ball)
@@ -464,7 +522,7 @@ class Overlay(QtWidgets.QWidget):
             b.setCursor(QtCore.Qt.PointingHandCursor)
             b.setStyleSheet(
                 f"QPushButton{{background:rgb{rgb};border-radius:12px;"
-                "border:2px solid rgba(255,255,255,120);padding:0;}}"
+                "border:2px solid rgba(255,255,255,120);padding:0;}"
                 "QPushButton:hover{border:2px solid white;}"
             )
             b.clicked.connect(lambda _=False, c=rgb, n=name: self.set_theme(c, n))
@@ -692,6 +750,25 @@ class Overlay(QtWidgets.QWidget):
             self.setGeometry(self._saved_geometry)
         self._fullscreen = not self._fullscreen
         self.toast("Covering screen" if self._fullscreen else "Windowed")
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.pass_button.show()
+        self.pass_button.raise_()
+
+    def toggle_click_through(self):
+        """On: every click and touch goes to the game. Turn off with the button or F8."""
+        self.click_through = not self.click_through
+        self.carrying = self.dragging_handle = None
+        self.panel.hide()
+        self.setWindowFlag(QtCore.Qt.WindowTransparentForInput, self.click_through)
+        self.show()  # changing a window flag hides the window
+        self.raise_()
+        if self.power.isVisible():
+            self.power.raise_()
+        self.pass_button.set_on(self.click_through)
+        self.pass_button.raise_()
+        self.toast("Clicks go to the game (F8 to edit)" if self.click_through else "Overlay can be edited")
 
     def toggle_lock(self):
         self.locked = not self.locked
@@ -1382,6 +1459,9 @@ class Overlay(QtWidgets.QWidget):
         self.paint_scene(painter)
 
     def paint_scene(self, painter: QtGui.QPainter):
+        if self.recorder.busy:  # nothing over the table while pictures are taken
+            self.recorder.paint(painter)
+            return
         thick = self.line_thickness
         pen_main = QtGui.QPen(self.color_universal, thick, cap=QtCore.Qt.RoundCap)
         react = self.flags["react_shot"]
@@ -1541,6 +1621,8 @@ class Overlay(QtWidgets.QWidget):
 
         if self.flags["hud"]:
             self._paint_hud(painter, info, segments, pocketed)
+        if self.flags["recorder"]:
+            self.recorder.paint(painter)
         self._paint_toasts(painter)
         if self.show_help:
             self._paint_help(painter)
@@ -1731,6 +1813,14 @@ class Overlay(QtWidgets.QWidget):
             QtCore.Qt.Key_V: lambda: self.set_flag("ruler", not self.flags["ruler"], notify=True),
             QtCore.Qt.Key_Y: lambda: self.set_flag("hide_circles", not self.flags["hide_circles"], notify=True),
         }
+        # recorder on: R records (the Reset button in the menu still resets)
+        if k == QtCore.Qt.Key_R and not ctrl and self.flags["recorder"]:
+            if not e.isAutoRepeat():
+                self.recorder.press_r()
+            return
+        if k == QtCore.Qt.Key_Escape and self.recorder.busy:
+            self.recorder.cancel()
+            return
         # S = screenshot of the table (overlay hidden)
         if k == QtCore.Qt.Key_S and not ctrl:
             if not e.isAutoRepeat():
@@ -2259,6 +2349,7 @@ class Overlay(QtWidgets.QWidget):
         if hasattr(self, "_switches"):
             self._sync_panel()
             self._sync_timer()
+            self.recorder.set_enabled(self.flags["recorder"])
             self.toast("Settings loaded ✔")
         log.info("Config loaded")
         self.update()
