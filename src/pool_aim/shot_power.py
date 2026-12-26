@@ -16,33 +16,36 @@ How the ball moves:
 from __future__ import annotations
 
 import bisect
+import json
+import logging
 import math
+from pathlib import Path
 
 RULER = 32.0
 ROLL_DECEL = 1.39  # units / s^2, measured from your screen recordings
 SPEED_TO_UNITS_PER_S = math.sqrt(2 * ROLL_DECEL)
 
-# cushion and cloth (fitted together: do not change one on its own)
-E0 = 1.35010  # bounce = E0 - E1*n + E2*n*n/1000 (n = speed into the cushion)
-E1 = 0.01853
-GRIP = 0.06433  # along-cushion slip removed at a hit
-SPIN_N = 1.10118
-SPIN_T = 1.04749
+# cushion and cloth (fitted together on 26 Dec 2026 to the recorded paths: do not change one on its own)
+E0 = 1.14616  # bounce = E0 - E1*n + E2*n*n/1000 (n = speed into the cushion)
+E1 = 0.01334
+GRIP = 0.07038  # along-cushion slip removed at a hit
+SPIN_N = 1.07144
+SPIN_T = 1.02165
 START_ROLL = 0.08132  # roll right after the cue strike
-SLIDE = 14.23240  # sliding slows this much harder than rolling
-SIDE = 0.82152  # side spin picked up at a cushion
-ROLL_FROM_N = -0.76317
-ROLL_FROM_T = -0.27898
-KICK_N = 0.22228
-KICK_T = 0.01026
-GRIP1 = 0.34288
-E2 = 0.17852
-KICK1 = 0.05595
-SIDE_KEEP = 0.61065  # side spin left over from earlier hits
-RAIL_L = -0.21117  # where the ball really bounces, in units from the box edges
-RAIL_R = -0.13635
-RAIL_T = -0.13157
-RAIL_B = -0.03807
+SLIDE = 15.33684  # sliding slows this much harder than rolling
+SIDE = 0.35522  # side spin picked up at a cushion
+ROLL_FROM_N = -0.59446
+ROLL_FROM_T = -0.03335
+KICK_N = 0.15691
+KICK_T = -0.04900
+GRIP1 = 0.32632
+E2 = 0.15848
+KICK1 = -0.03559
+SIDE_KEEP = 0.99991  # side spin left over from earlier hits
+RAIL_L = 0.14108  # where the ball really bounces, in units from the box edges
+RAIL_R = -0.23109
+RAIL_T = 0.07447
+RAIL_B = -0.39081
 BOUNCE = 0.738  # only used to draw lines when no power is being read
 
 # Side (middle) pockets take the ball only when its centre passes this close, in table units.
@@ -51,13 +54,13 @@ SIDE_CAPTURE = 0.93
 # (power %, speed v). Above 100 = cue pulled past the 100 mark.
 # Refitted 26 Dec 2026 to 111 recorded training shots. No shots below 10 %: those rows are scaled, not measured.
 SPEEDS = [
-    (0, 0.0000), (5, 1.9126), (7, 2.1464), (10, 3.5003), (12.5, 4.1106),
-    (15, 5.1347), (18, 6.1743), (22, 7.6025), (26, 9.1470), (30, 10.5905),
-    (35, 12.4633), (40, 14.4409), (45, 16.5009), (50, 18.7504), (55, 20.5915),
-    (60, 22.2295), (65, 23.9945), (70, 26.0427), (75, 27.8467), (80, 29.7765),
-    (84, 31.9874), (87, 33.8472), (90, 36.2012), (92, 38.8956), (94, 41.6894),
-    (96, 43.3795), (97, 46.3594), (98, 46.9112), (99, 49.0032), (100, 51.5838),
-    (101.3, 56.3665),
+    (0, 0.0000), (5, 1.9237), (7, 2.1589), (10, 3.5207), (12.5, 4.1302),
+    (15, 5.1539), (18, 6.1896), (22, 7.6087), (26, 9.1391), (30, 10.5637),
+    (35, 12.4057), (40, 14.5397), (45, 16.8029), (50, 19.3086), (55, 21.4405),
+    (60, 23.4008), (65, 25.4560), (70, 27.8430), (75, 30.0006), (80, 32.3244),
+    (84, 34.9348), (87, 37.1400), (90, 39.9131), (92, 43.0199), (94, 46.2558),
+    (96, 48.2829), (97, 51.6807), (98, 52.3779), (99, 54.7995), (100, 57.7756),
+    (101.3, 63.2606),
 ]
 _P = [p for p, _ in SPEEDS]
 _V = [v for _, v in SPEEDS]
@@ -221,3 +224,24 @@ def trim(segments, length, pocket_radius=0.0):
         out.append((a, b))
         left -= seg
     return out, None
+
+
+def _load_calibration():
+    """Values saved by calibrate.py (calibration.json next to this file) replace the ones above."""
+    global _P, _V
+    path = Path(__file__).with_name("calibration.json")
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text())
+        speeds = [(float(p), float(v)) for p, v in data.pop("SPEEDS")]
+        values = {k: float(v) for k, v in data.items() if k.isupper() and k in globals()}
+    except (OSError, ValueError, KeyError, TypeError) as ex:
+        logging.getLogger("pool_aim").warning("calibration.json ignored: %s", ex)
+        return
+    globals().update(values, SPEEDS=speeds)
+    _P = [p for p, _ in speeds]
+    _V = [v for _, v in speeds]
+
+
+_load_calibration()

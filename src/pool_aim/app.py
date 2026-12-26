@@ -123,10 +123,10 @@ DEFAULT_FLAGS = {
     "ball_detect": True,
     "yolo_detect": True,
     "react_shot": False,
-    "hide_circles": True,
+    "hide_circles": False,
     "ruler": False,
     "power_box": True,
-    "recorder": True,
+    "recorder": False,
 }
 FLAG_LABELS = [
     ("lines", "Pocket lines"),

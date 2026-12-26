@@ -1,1 +1,2 @@
 PyQt5>=5.15.9,<6
+PYTHONPATH=src python3 -m pool_aim.calibrate
