@@ -74,3 +74,34 @@ def pocket_at(point, cushion):
         if math.hypot(x - cx, y - cy) <= rad:
             return i
     return None
+
+
+def _seg_dist(p, a, b):
+    ax, ay, dx, dy = a[0], a[1], b[0] - a[0], b[1] - a[1]
+    u = max(0.0, min(1.0, ((p[0] - ax) * dx + (p[1] - ay) * dy) / (dx * dx + dy * dy)))
+    return math.hypot(p[0] - ax - u * dx, p[1] - ay - u * dy)
+
+
+def clean_drop(a, b, cushion, ball_r):
+    """Pocket index if a ball of radius ``ball_r`` rolling from a towards b (and on) drops in with its
+    WHOLE width, touching no cushion or jaw on the way. Otherwise None."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = math.hypot(dx, dy)
+    if length < 1e-9:
+        return None
+    step = ball_r / 8
+    ux, uy = dx / length * step, dy / length * step
+    walls = [(p, q) for chain in cushions(cushion) for p, q in zip(chain, chain[1:])]
+    before = [_seg_dist(a, p, q) for p, q in walls]
+    x, y = a
+    for _ in range(int(2 * (cushion[2] - cushion[0]) / step)):
+        x, y = x + ux, y + uy
+        pocket = pocket_at((x, y), cushion)
+        if pocket is not None:
+            return pocket
+        now = [_seg_dist((x, y), p, q) for p, q in walls]
+        # touching counts only while getting closer (a ball leaving a rail is fine)
+        if any(n < 0.97 * ball_r and n < m - 1e-9 for n, m in zip(now, before)):
+            return None
+        before = now
+    return None

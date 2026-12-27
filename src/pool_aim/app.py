@@ -25,6 +25,7 @@ from pathlib import Path
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import __version__, config, geometry, power, shot_power, table_finder, table_shape, vision
+from .continuous import ContinuousRecorder
 from .shot_recorder import ShotRecorder
 from .themes import THEMES, next_theme
 
@@ -92,21 +93,12 @@ SIZING = {
     # Set to "" to disable.
     "screenshot_hotkey": "d",
 
-    # Centre ruler (key V): a left-to-right measuring line between the side cushions.
-    "ruler_pieces": 32,  # main divisions, numbered 0 .. 32
-    "ruler_sub_pieces": 3,  # each main division is split into this many parts
-    "ruler_tick": 9.0,  # half-height of a main tick (px)
-    "ruler_sub_tick": 4.0,  # half-height of a sub tick (px)
-
     # Drawing / interaction
     "corner_radius": 22.0,
     "border_width": 3,
     "line_thickness": 3,
     "handle_radius": 12.0,
     "grip_size": 10,
-    # Auto-size keyboard steps in pixels per side (+ / -, Shift = big step)
-    "auto_step": 4.0,
-    "auto_step_big": 16.0,
 }
 
 DEFAULT_FLAGS = {
@@ -118,13 +110,10 @@ DEFAULT_FLAGS = {
     "pocket_glow": False,
     "ghost": False,
     "hud": False,
-    "animate": False,
-    "auto_size": False,
     "ball_detect": True,
     "yolo_detect": True,
     "react_shot": False,
     "hide_circles": False,
-    "ruler": False,
     "power_box": True,
     "recorder": False,
 }
@@ -137,15 +126,12 @@ FLAG_LABELS = [
     ("pocket_glow", "Pocket glow when the shot goes in (N)"),
     ("ghost", "Ghost ball + cut angle"),
     ("hud", "Shot info HUD"),
-    ("animate", "Animations"),
-    ("auto_size", "Auto size (all sides together)"),
     ("ball_detect", "Auto-centre on ball (reads screen)"),
     ("yolo_detect", "AI ball finder (best.pt)"),
     ("react_shot", "React shot (hides bank / double bank)"),
     ("hide_circles", "Hide all circles"),
-    ("ruler", "Centre ruler (V)"),
     ("power_box", "Power box (Z)"),
-    ("recorder", "Shot recorder (R = record one shot)"),
+    ("recorder", "Shot recorder (R = one shot, V = continuous)"),
 ]
 SHORTCUTS = [
     ("Enter", "Lock / unlock the table"),
@@ -158,7 +144,6 @@ SHORTCUTS = [
     ("U", "Re-aim: keep C, point 8 along the game's new ball-path line"),
     ("E", "React shot: C on cue ball, A sets angle, T on target ball"),
     ("Y", "Hide / show all circles"),
-    ("V", "Centre ruler on / off"),
     ("Z", "Power box on / off"),
     ("F", "Auto-fit the table and the power box"),
     ("U (React shot)", "Match line to the game line"),
@@ -170,12 +155,9 @@ SHORTCUTS = [
     ("Q", "AI ball finder (best.pt) on / off"),
     ("S", "Save a screenshot of the table (overlay hidden)"),
     ("F9", "Screenshot from anywhere, even when the game has focus"),
-    ("M", "Auto size / manual size"),
     ("B", "Auto-centre circle on clicked ball"),
-    ("+  /  -", "Auto size: grow / shrink all sides"),
     ("C", "Cycle colour theme"),
-    ("A", "Toggle animations"),
-    ("H", "Toggle shot info HUD"),
+    ("H", "Start / stop repeating U (4 times a second)"),
     ("F2", "Open / close settings"),
     ("R", "Reset table and balls"),
     ("F11", "Cover the whole screen"),
@@ -355,8 +337,9 @@ class Overlay(QtWidgets.QWidget):
     # Emitted from the global-hotkey thread; handled on the Qt GUI thread.
     clickThroughRequested = QtCore.pyqtSignal()  # F8, safe to emit from the hotkey thread
     screenshotRequested = QtCore.pyqtSignal()
+    visibilityRequested = QtCore.pyqtSignal()  # F7, show / hide the overlay
 
-    def __init__(self, animate: bool | None = None):
+    def __init__(self):
         super().__init__()
         self.setMouseTracking(True)
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
@@ -389,7 +372,6 @@ class Overlay(QtWidgets.QWidget):
         self._pending_rail = None  # rail chosen with I/J/K/L, waiting for a pocket number
         self._pending_rail_time = 0.0
         self._toasts: list[tuple[str, float]] = []
-        self._t0 = time.monotonic()
         self._hotkey_handle = None
         self.power = power.PowerWindow()  # separate window: can go anywhere
         self.power.findRequested.connect(self.find_power_bar)
@@ -409,16 +391,15 @@ class Overlay(QtWidgets.QWidget):
         self.menu_button.clicked.connect(self._toggle_panel)
 
         self.recorder = ShotRecorder(self)
+        self.continuous = ContinuousRecorder(self)
         self.load_config()
         self.recorder.set_enabled(self.flags["recorder"])
-        if animate is not None:
-            self.flags["animate"] = animate
         self._build_panel()
 
-        self._timer = QtCore.QTimer(self)
-        self._timer.setInterval(33)
-        self._timer.timeout.connect(self.update)
-        self._sync_timer()
+        self._auto_aim = False  # key H: repeat U
+        self._auto_timer = QtCore.QTimer(self)
+        self._auto_timer.setInterval(250)
+        self._auto_timer.timeout.connect(self._auto_aim_tick)
         self.resize(1200, 800)
 
         self._hold = PowerHold()
@@ -430,6 +411,9 @@ class Overlay(QtWidgets.QWidget):
         self.pass_button = PassButton()
         self.pass_button.clicked.connect(self.toggle_click_through)
         self.clickThroughRequested.connect(self.toggle_click_through)
+        self.visibilityRequested.connect(self.toggle_visible)
+        self.pass_button.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.pass_button.customContextMenuRequested.connect(lambda _: self.toggle_visible())
         screen = QtWidgets.QApplication.primaryScreen().availableGeometry()
         self.pass_button.move(screen.right() - 170, screen.top() + 10)
 
@@ -444,7 +428,9 @@ class Overlay(QtWidgets.QWidget):
             from pynput import keyboard as pk  # pip install pynput
 
             combo = f"<{key.lower()}>" if len(key) > 1 else key.lower()  # "f9" -> "<f9>"
-            keys = {"r": self.recorder.toggle.emit,  # ignored while the recorder is off
+            keys = {"v": self.continuous.toggle.emit,
+                    "r": self.recorder.toggle.emit,  # ignored while the recorder is off
+                    "<f7>": self.visibilityRequested.emit,
                     "<f8>": self.clickThroughRequested.emit}
             if key:
                 keys[combo] = self.screenshotRequested.emit
@@ -455,7 +441,9 @@ class Overlay(QtWidgets.QWidget):
             log.warning("Global hotkey unavailable (%s). Install with: pip install pynput", ex)
 
     def closeEvent(self, e):
+        self.continuous.stop()
         self.recorder.set_enabled(False)
+        self._auto_timer.stop()
         self._power_timer.stop()
         self.pass_button.close()
         self.power.close()
@@ -468,13 +456,9 @@ class Overlay(QtWidgets.QWidget):
         super().closeEvent(e)
     # ---------------- State helpers -----------------
     @property
-    def t(self) -> float:
-        """Seconds since start (drives all animations)."""
-        return time.monotonic() - self._t0
-
-    @property
     def ball_radius(self) -> float:
-        return self.table_rect.width() * self.ball_ratio
+        # diameter = 1/32 of the cushion-to-cushion width
+        return (self.table_rect.width() - 2 * SIZING["cushion_inset"]) / 64
 
     def reset_layout(self):
         self.table_rect = QtCore.QRectF(*SIZING["default_table"])
@@ -490,16 +474,9 @@ class Overlay(QtWidgets.QWidget):
         self.marker = QtCore.QPointF(r.center())
         self.white = QtCore.QPointF(self.p1)  # W: the cue ball
 
-    def _sync_timer(self):
-        if not hasattr(self, "_timer"):
-            return
-        if self.flags["animate"]:
-            self._timer.start()
-        else:
-            self._timer.stop()
-        self.update()
-
     def toast(self, text: str):
+        if self._auto_aim and not text.startswith("Auto re-aim"):
+            return  # no message spam while U repeats
         self._toasts.append((text, time.monotonic()))
         self._toasts = self._toasts[-3:]
         self.update()
@@ -507,8 +484,6 @@ class Overlay(QtWidgets.QWidget):
 
     def set_flag(self, name: str, value: bool, notify: bool = False):
         self.flags[name] = value
-        if name == "animate":
-            self._sync_timer()
         if name in self._switches:
             sw = self._switches[name]
             if sw.isChecked() != value:
@@ -517,6 +492,8 @@ class Overlay(QtWidgets.QWidget):
                 sw.blockSignals(False)
         if name == "recorder":
             self.recorder.set_enabled(value)
+            if not value:
+                self.continuous.stop()
         if name == "react_shot" and value:
             # let the overlay repaint first, then lock C onto the white ball
             QtCore.QTimer.singleShot(60, self.lock_cue_ball)
@@ -803,14 +780,29 @@ class Overlay(QtWidgets.QWidget):
         self.pass_button.show()
         self.pass_button.raise_()
 
+    def toggle_visible(self):
+        """F7 or right-click on the Touch game button: show or hide the overlay."""
+        if self.isVisible():
+            self.carrying = self.dragging_handle = None
+            self.panel.hide()
+            self.hide()
+            self.power.hide()
+        else:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            self.pass_button.raise_()
+
     def toggle_click_through(self):
         """On: every click and touch goes to the game. Turn off with the button or F8."""
         self.click_through = not self.click_through
         self.carrying = self.dragging_handle = None
         self.panel.hide()
+        was_visible = self.isVisible()
         self.setWindowFlag(QtCore.Qt.WindowTransparentForInput, self.click_through)
-        self.show()  # changing a window flag hides the window
-        self.raise_()
+        if was_visible:
+            self.show()  # changing a window flag hides the window
+            self.raise_()
         if self.power.isVisible():
             self.power.raise_()
         self.pass_button.set_on(self.click_through)
@@ -855,25 +847,31 @@ class Overlay(QtWidgets.QWidget):
         painter.setPen(QtGui.QPen(red, width, cap=QtCore.Qt.RoundCap, join=QtCore.Qt.RoundJoin))
         painter.drawPath(path)
 
+    def _paint_edges(self, painter, a, b):
+        """Thin lines one ball radius (0.5 unit) left and right of a path: the space the ball really takes."""
+        ux, uy = geometry.unit(_xy(a), _xy(b))
+        side = QtCore.QPointF(-uy * self.ball_radius, ux * self.ball_radius)
+        painter.setPen(QtGui.QPen(self._rgba(150), 1.0))
+        painter.drawLine(a + side, b + side)
+        painter.drawLine(a - side, b - side)
+
     def _pocket_for(self, a: QtCore.QPointF, b: QtCore.QPointF, max_end_dist: float | None = None):
         """The pocket (QPointF) a ball enters when it rolls from a towards b and beyond, or None."""
-        idx = geometry.pocket_on_line(
-            _xy(a),
-            _xy(b),
-            self._cushion_rect(),
-            self.pocket_radius * SIZING["pocket_glow_tol"],
-            SIZING["pocket_entry_max_deg"],
-            max_end_dist,
-        )
-        return None if idx is None else self.pocket_centers()[idx]
+        cushion = self._cushion_rect()
+        idx = table_shape.clean_drop(_xy(a), _xy(b), cushion, self.ball_radius)
+        if idx is None:
+            return None
+        pocket = self.pocket_centers()[idx]
+        if max_end_dist is not None and dist(b, pocket) > max_end_dist:
+            return None
+        return pocket
 
     def _paint_pocket_glow(self, painter, pk: QtCore.QPointF):
         """Soft green glow + ring on a pocket: the line really drops into it."""
-        pulse = self._pulse()
         base = QtGui.QColor(*SIZING["pocket_glow_color"])
-        radius = self.pocket_radius * SIZING["pocket_glow_scale"] * (1.0 + 0.12 * pulse)
+        radius = self.pocket_radius * SIZING["pocket_glow_scale"]
         grad = QtGui.QRadialGradient(pk, radius)
-        for stop, alpha in ((0.0, 200 + int(40 * pulse)), (0.45, 110), (1.0, 0)):
+        for stop, alpha in ((0.0, 220), (0.45, 110), (1.0, 0)):
             c = QtGui.QColor(base)
             c.setAlpha(alpha)
             grad.setColorAt(stop, c)
@@ -910,8 +908,9 @@ class Overlay(QtWidgets.QWidget):
             self.update()
 
     def _sample_power(self):
-        if self.power.isVisible() != bool(self.flags["power_box"]):
-            self.power.setVisible(bool(self.flags["power_box"]))
+        wanted = bool(self.flags["power_box"]) and self.isVisible()
+        if self.power.isVisible() != wanted:
+            self.power.setVisible(wanted)
             self.power.raise_()
         if not self.power.isVisible() or not vision.available():
             return
@@ -1026,7 +1025,7 @@ class Overlay(QtWidgets.QWidget):
         p = self._hold.value if self.flags["power_box"] else None
         if p is None:
             return None
-        cl, _, cr, _ = self._cushion_rect()  # 32 units = cushion to cushion (the ruler)
+        cl, _, cr, _ = self._cushion_rect()  # 32 units = cushion to cushion 
         return shot_power.distance(p) * (cr - cl) / shot_power.RULER
 
     def _predict(self, start, direction, length):
@@ -1242,7 +1241,6 @@ class Overlay(QtWidgets.QWidget):
             self._draw_shadow_line(painter, s, e2, narrow=True)
             painter.setPen(bank_pen)
             painter.drawLine(s, e2)
-            self._draw_flow(painter, s, e2, speed=60 + 10 * min(i, 4))
             if i < len(cue_segs) - 1 and (self._react_bounces is None or i in self._react_bounces):
                 painter.setBrush(self._rgba(200))
                 painter.setPen(QtCore.Qt.NoPen)
@@ -1273,13 +1271,12 @@ class Overlay(QtWidgets.QWidget):
             painter.drawLine(s, e2)
             painter.setPen(QtGui.QPen(black, thick + 1, cap=QtCore.Qt.RoundCap))
             painter.drawLine(s, e2)
-            self._draw_flow(painter, s, e2, speed=70)
         if pocket is not None:
             self._ring(
                 painter,
                 pocket,
-                self.pocket_radius + 3 + 5 * self._pulse(),
-                color=self._rgba(int(120 + 130 * self._pulse())),
+                self.pocket_radius + 5,
+                color=self._rgba(185),
                 width=2,
             )
             if self._glow_on():
@@ -1457,36 +1454,6 @@ class Overlay(QtWidgets.QWidget):
         self.update()
 
     # ---- auto resize (moving one side moves all four sides by the same amount)
-    def _grow_all_sides(self, d: float):
-        r = QtCore.QRectF(self.table_rect)
-        if d > 0:
-            d = min(d, r.left(), r.top(), self.width() - r.right(), self.height() - r.bottom())
-        else:
-            max_shrink = min(
-                (r.width() - SIZING["min_width"]) / 2, (r.height() - SIZING["min_height"]) / 2
-            )
-            d = max(d, -max(0.0, max_shrink))
-        if abs(d) < 1e-6:
-            return
-        r.adjust(-d, -d, d, d)
-        self.table_rect = r
-        self._keep_points_inside()
-        self.update()
-
-    def _auto_resize_from_grip(self, idx: int, pos: QtCore.QPointF):
-        pos = self._clamp_to_window(pos)
-        r = self.table_rect
-        c = r.center()
-        hw, hh = r.width() / 2, r.height() / 2
-        dx, dy = abs(pos.x() - c.x()) - hw, abs(pos.y() - c.y()) - hh
-        if idx in (1, 6):  # top / bottom edge
-            d = dy
-        elif idx in (3, 4):  # left / right edge
-            d = dx
-        else:  # corners
-            d = (dx + dy) / 2
-        self._grow_all_sides(d)
-
     # ------------- Pockets -------------
     def pocket_centers(self):
         return [_pt(c) for c in geometry.pocket_centers(self._cushion_rect())]
@@ -1511,21 +1478,6 @@ class Overlay(QtWidgets.QWidget):
         painter.setPen(QtGui.QPen(self._rgba(70), inner, cap=QtCore.Qt.RoundCap))
         painter.drawLine(a, b)
 
-    def _draw_flow(self, painter, a, b, speed=60.0, alpha=230):
-        """Animated light pulses travelling along a segment."""
-        if not self.flags["animate"]:
-            return
-        pen = QtGui.QPen(
-            QtGui.QColor(255, 255, 255, alpha), max(1.5, self.line_thickness * 0.6), cap=QtCore.Qt.RoundCap
-        )
-        pen.setDashPattern([0.1, 16.0])
-        pen.setDashOffset(-self.t * speed / max(pen.widthF(), 1.0))
-        painter.setPen(pen)
-        painter.drawLine(a, b)
-
-    def _pulse(self) -> float:
-        return 0.5 + 0.5 * math.sin(self.t * 4.0) if self.flags["animate"] else 0.5
-
     def _circle(self, painter, *args):
         if not self.flags["hide_circles"]:
             painter.drawEllipse(*args)
@@ -1542,6 +1494,9 @@ class Overlay(QtWidgets.QWidget):
         self.paint_scene(painter)
 
     def paint_scene(self, painter: QtGui.QPainter):
+        if self.continuous.active:  # nothing over the table while pictures are taken
+            self.continuous.paint(painter)
+            return
         if self.recorder.busy:  # nothing over the table while pictures are taken
             self.recorder.paint(painter)
             return
@@ -1561,10 +1516,6 @@ class Overlay(QtWidgets.QWidget):
         for x, y, radius in table_shape.pockets(cushion):
             painter.drawEllipse(QtCore.QPointF(x, y), radius, radius)
 
-        # Drawn early so the aim lines and circles stay on top of it
-        if self.flags["ruler"]:
-            self._paint_ruler(painter)
-
         # Pocket lines from marker
         if self.flags["lines"]:
             if red_on or glow_on:
@@ -1576,7 +1527,9 @@ class Overlay(QtWidgets.QWidget):
                 if red_on:
                     self._paint_band(painter, [(self.marker, centres[i]) for i in ok])
                 if glow_on:
-                    glows.extend(centres[i] for i in ok)
+                    glows.extend(
+                        centres[i] for i in ok if self._pocket_for(self.marker, centres[i]) is not None
+                    )
             for c in self.pocket_centers():
                 self._draw_shadow_line(painter, self.marker, c)
             painter.setPen(pen_main)
@@ -1599,6 +1552,7 @@ class Overlay(QtWidgets.QWidget):
             self._draw_shadow_line(painter, self.p1, end)
             painter.setPen(pen_main)
             painter.drawLine(self.p1, end)
+            self._paint_edges(painter, self.p1, end)
 
         # Bank / double bank (replaced by React shot when that mode is on)
         segments = []
@@ -1630,7 +1584,7 @@ class Overlay(QtWidgets.QWidget):
                 if roll is None:
                     pk = self._pocket_for(*segments[-1], max_end_dist=self._rail_reach())
                 else:
-                    pk = potted
+                    pk = potted if potted is not None and self._pocket_for(*segments[-1]) is not None else None
                 band = list(segments)
                 if pk is not None:
                     if glow_on:
@@ -1643,7 +1597,7 @@ class Overlay(QtWidgets.QWidget):
                 self._draw_shadow_line(painter, s, e2, narrow=True)
                 painter.setPen(bank_pen)
                 painter.drawLine(s, e2)
-                self._draw_flow(painter, s, e2, speed=60 + 10 * min(i, 4))
+                self._paint_edges(painter, s, e2)
                 if i < len(segments) - 1 and (bounces is None or i in bounces):
                     # rail impact marker
                     painter.setBrush(self._rgba(200))
@@ -1671,7 +1625,7 @@ class Overlay(QtWidgets.QWidget):
             self._circle(painter, self.p3, self.ball_radius, self.ball_radius)
         if self.carrying is not None:
             c = getattr(self, self.carrying)
-            self._ring(painter, c, self.ball_radius + 4 + 4 * self._pulse(), color=self._rgba(210), width=2)
+            self._ring(painter, c, self.ball_radius + 6, color=self._rgba(210), width=2)
         # tiny labels so first-time users know which is which
         painter.setPen(QtGui.QColor(255, 255, 255, 0 if self.flags["hide_circles"] else 230))
         small = QtGui.QFont(self.font())
@@ -1710,34 +1664,6 @@ class Overlay(QtWidgets.QWidget):
         if self.show_help:
             self._paint_help(painter)
 
-    def _paint_ruler(self, painter):
-        """Horizontal measuring line through the table centre, cushion to cushion."""
-        left, top, right, bottom = self._cushion_rect()
-        y = (top + bottom) / 2
-        pieces = SIZING["ruler_pieces"]
-        parts = SIZING["ruler_sub_pieces"]
-        total = pieces * parts
-        step = (right - left) / total
-
-        painter.save()
-        painter.setBrush(QtCore.Qt.NoBrush)
-        painter.setPen(QtGui.QPen(self._rgba(220), 1.2))
-        painter.drawLine(QtCore.QPointF(left, y), QtCore.QPointF(right, y))
-
-        font = QtGui.QFont(self.font())
-        font.setPointSizeF(7.0)
-        painter.setFont(font)
-        for i in range(total + 1):
-            x = left + i * step
-            major = i % parts == 0
-            h = SIZING["ruler_tick"] if major else SIZING["ruler_sub_tick"]
-            painter.setPen(QtGui.QPen(self._rgba(255 if major else 170), 1.4 if major else 1.0))
-            painter.drawLine(QtCore.QPointF(x, y - h), QtCore.QPointF(x, y + h))
-            if major:
-                label = QtCore.QRectF(x - 12, y + h + 1, 24, 12)
-                painter.drawText(label, QtCore.Qt.AlignCenter, str(i // parts))
-        painter.restore()
-
     def _paint_ghost(self, painter, segments, end):
         rect = self._cushion_rect()
         cue, obj = _xy(self.p1), _xy(end)
@@ -1752,8 +1678,6 @@ class Overlay(QtWidgets.QWidget):
 
         # object ball -> pocket guide
         pen = QtGui.QPen(self._rgba(220), max(1.5, self.line_thickness * 0.7), QtCore.Qt.DashLine, QtCore.Qt.RoundCap)
-        if self.flags["animate"]:
-            pen.setDashOffset(-self.t * 3)
         painter.setPen(pen)
         painter.setBrush(QtCore.Qt.NoBrush)
         painter.drawLine(_pt(obj), _pt(pocket))
@@ -1765,7 +1689,7 @@ class Overlay(QtWidgets.QWidget):
         painter.setPen(QtGui.QPen(self._rgba(255), 1.8, QtCore.Qt.DotLine))
         self._circle(painter, _pt(ghost), self.ball_radius, self.ball_radius)
         # target pocket highlight
-        self._ring(painter, _pt(pocket), self.pocket_radius + 4 + 3 * self._pulse(), color=self._rgba(190), width=2)
+        self._ring(painter, _pt(pocket), self.pocket_radius + 5, color=self._rgba(190), width=2)
         # angle label near object ball
         label = f"{angle:.0f}°"
         font = QtGui.QFont(self.font())
@@ -1799,7 +1723,6 @@ class Overlay(QtWidgets.QWidget):
         font.setPointSizeF(9.5)
         painter.setFont(font)
         parts = ["🔒 Locked" if self.locked else "🔓 Unlocked"]
-        parts.append("Auto size" if self.flags["auto_size"] else "Manual size")
         if self.flags["react_shot"]:
             parts.append("React shot")
         if info:
@@ -1884,22 +1807,25 @@ class Overlay(QtWidgets.QWidget):
             QtCore.Qt.Key_Return: self.toggle_lock,
             QtCore.Qt.Key_Enter: self.toggle_lock,
             QtCore.Qt.Key_G: lambda: self.set_flag("ghost", not self.flags["ghost"], notify=True),
-            QtCore.Qt.Key_H: lambda: self.set_flag("hud", not self.flags["hud"], notify=True),
-            QtCore.Qt.Key_A: lambda: self.set_flag("animate", not self.flags["animate"], notify=True),
+            QtCore.Qt.Key_H: self.toggle_auto_aim,
             QtCore.Qt.Key_T: lambda: self.set_flag("three_line", not self.flags["three_line"], notify=True),
             QtCore.Qt.Key_N: lambda: self.set_flag("pocket_glow", not self.flags["pocket_glow"], notify=True),
-            QtCore.Qt.Key_M: lambda: self.set_flag("auto_size", not self.flags["auto_size"], notify=True),
             QtCore.Qt.Key_B: lambda: self.set_flag("ball_detect", not self.flags["ball_detect"], notify=True),
             QtCore.Qt.Key_Q: lambda: self.set_flag("yolo_detect", not self.flags["yolo_detect"], notify=True),
             QtCore.Qt.Key_E: lambda: self.set_flag("react_shot", not self.flags["react_shot"], notify=True),
             QtCore.Qt.Key_W: self.lock_cue_ball,
-            QtCore.Qt.Key_V: lambda: self.set_flag("ruler", not self.flags["ruler"], notify=True),
             QtCore.Qt.Key_Y: lambda: self.set_flag("hide_circles", not self.flags["hide_circles"], notify=True),
         }
+        # recorder on: V records every shot until pressed again 
+        if k == QtCore.Qt.Key_V and not ctrl and self.flags["recorder"]:
+            if not e.isAutoRepeat():
+                self.continuous.press_v()
+            return
         # recorder on: R records (the Reset button in the menu still resets)
         if k == QtCore.Qt.Key_R and not ctrl and self.flags["recorder"]:
             if not e.isAutoRepeat():
-                self.recorder.press_r()
+                if not self.continuous.active:
+                    self.recorder.press_r()
             return
         if k == QtCore.Qt.Key_Escape and self.recorder.busy:
             self.recorder.cancel()
@@ -1924,12 +1850,6 @@ class Overlay(QtWidgets.QWidget):
             return
 
         # + / - grow or shrink every side together (auto size)
-        if k in (QtCore.Qt.Key_Plus, QtCore.Qt.Key_Equal, QtCore.Qt.Key_Minus, QtCore.Qt.Key_Underscore):
-            if not self.locked:
-                step = SIZING["auto_step_big"] if e.modifiers() & QtCore.Qt.ShiftModifier else SIZING["auto_step"]
-                grow = k in (QtCore.Qt.Key_Plus, QtCore.Qt.Key_Equal)
-                self._grow_all_sides(step if grow else -step)
-            return
 
         # I / J / K / L pick a rail, then 1-6 picks the pocket (tap, or hold the rail key)
         if k in RAIL_KEYS and not ctrl:
@@ -2081,7 +2001,7 @@ class Overlay(QtWidgets.QWidget):
         Returns (rgb, dpr, (origin_x, origin_y)) where origin is the table's top-left in
         overlay coordinates, or None if the grab failed.
         """
-        pix = self._grab_table_pixmap()
+        pix = self._grab_table_pixmap(40 if self._auto_aim else 120)
         if pix is None:
             return None
         dpr = pix.devicePixelRatio() or 1.0
@@ -2181,6 +2101,26 @@ class Overlay(QtWidgets.QWidget):
         self.last_target = "p2"
         self.toast("C on target ball, 8 on its path")
         self.update()
+
+    def toggle_auto_aim(self):
+        """Key H: start / stop running U every 250 ms."""
+        self._auto_aim = not self._auto_aim
+        self.toast("Auto re-aim ON (H stops)" if self._auto_aim else "Auto re-aim OFF")
+        if self._auto_aim:
+            self._auto_timer.start()
+        else:
+            self._auto_timer.stop()
+
+    def _auto_aim_tick(self):
+        busy = self.carrying is not None or self.dragging_handle is not None or self.show_help
+        if busy or not self.isVisible() or self.recorder.busy or self.continuous.active:
+            return
+        self._auto_timer.stop()  # never let slow reads pile up
+        try:
+            self.adjust_aim_line()
+        finally:
+            if self._auto_aim:
+                self._auto_timer.start()
 
     def adjust_aim_line(self):
         """Key U: keep C where it is, re-read the game's ball-path line and re-point 8 along it."""
@@ -2335,12 +2275,9 @@ class Overlay(QtWidgets.QWidget):
         if isinstance(self.dragging_handle, tuple):
             kind, arg = self.dragging_handle
             if kind == "grip":
-                if self.flags["auto_size"]:
-                    self._auto_resize_from_grip(arg, pos)
-                else:
-                    self.grips[arg].pos_setter(pos)
-                    self._normalize_rect()
-                    self.update()
+                self.grips[arg].pos_setter(pos)
+                self._normalize_rect()
+                self.update()
                 return
             if kind == "table":
                 moved = QtCore.QRectF(self.table_rect)
@@ -2431,7 +2368,7 @@ class Overlay(QtWidgets.QWidget):
         self._keep_points_inside()
         if hasattr(self, "_switches"):
             self._sync_panel()
-            self._sync_timer()
+            self.update()
             self.recorder.set_enabled(self.flags["recorder"])
             self.toast("Settings loaded ✔")
         log.info("Config loaded")
@@ -2441,7 +2378,6 @@ class Overlay(QtWidgets.QWidget):
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(prog="pool-aim", description="Passive on-screen aiming overlay for pool/billiards.")
     ap.add_argument("--version", action="version", version=f"pool-aim {__version__}")
-    ap.add_argument("--no-animation", action="store_true", help="start with animations disabled")
     ap.add_argument("--fullscreen", action="store_true", help="start with the overlay covering the whole screen")
     ap.add_argument("--reset-config", action="store_true", help="ignore the saved settings file for this run")
     return ap.parse_args(argv)
@@ -2457,9 +2393,10 @@ def main(argv=None) -> None:
         os.environ["POOL_AIM_CONFIG"] = os.path.join(tempfile.mkdtemp(prefix="pool-aim-"), "config.json")
     QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_EnableHighDpiScaling, True)
     app = QtWidgets.QApplication(sys.argv[:1])
-    w = Overlay(animate=False if args.no_animation else None)
-    w.show()
+    w = Overlay()
+    w.pass_button.show()  # the overlay itself stays hidden until F7
     if args.fullscreen:
+        w.show()
         w.toggle_fullscreen()
     w.toast("Press F1 for help")
     sys.exit(app.exec_())

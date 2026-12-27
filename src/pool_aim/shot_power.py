@@ -25,29 +25,27 @@ RULER = 32.0
 ROLL_DECEL = 1.39  # units / s^2, measured from your screen recordings
 SPEED_TO_UNITS_PER_S = math.sqrt(2 * ROLL_DECEL)
 
-# cushion and cloth (fitted together on 26 Dec 2026 to the recorded paths: do not change one on its own)
-E0 = 1.14616  # bounce = E0 - E1*n + E2*n*n/1000 (n = speed into the cushion)
+E0 = 1.15919
 E1 = 0.01334
-GRIP = 0.07038  # along-cushion slip removed at a hit
-SPIN_N = 1.07144
-SPIN_T = 1.02165
-START_ROLL = 0.08132  # roll right after the cue strike
-SLIDE = 15.33684  # sliding slows this much harder than rolling
-SIDE = 0.35522  # side spin picked up at a cushion
-ROLL_FROM_N = -0.59446
-ROLL_FROM_T = -0.03335
-KICK_N = 0.15691
-KICK_T = -0.04900
-GRIP1 = 0.32632
 E2 = 0.15848
-KICK1 = -0.03559
-SIDE_KEEP = 0.99991  # side spin left over from earlier hits
-RAIL_L = 0.14108  # where the ball really bounces, in units from the box edges
-RAIL_R = -0.23109
-RAIL_T = 0.07447
-RAIL_B = -0.39081
-BOUNCE = 0.738  # only used to draw lines when no power is being read
-
+GRIP = 0.06769
+GRIP1 = 0.25337
+SPIN_N = 1.02900
+SPIN_T = 1.00806
+START_ROLL = 0.05719
+SLIDE = 15.23903
+SIDE = 0.46273
+SIDE_KEEP = 0.99991
+ROLL_FROM_N = -0.52759
+ROLL_FROM_T = -0.01414
+KICK_N = 0.16227
+KICK_T = -0.05980
+KICK1 = 0.02857
+RAIL_L = 0.0
+RAIL_R = 0.0
+RAIL_T = 0.0
+RAIL_B = 0.0
+BOUNCE = 0.738
 # Side (middle) pockets take the ball only when its centre passes this close, in table units.
 SIDE_CAPTURE = 0.93
 

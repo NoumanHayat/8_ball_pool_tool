@@ -12,19 +12,51 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
+import json
+from pathlib import Path
 
 from Box2D import b2CircleShape, b2ContactListener, b2EdgeShape, b2World
 
 from . import shot_power as sp
 
 SCALE = 0.8  # Box2D units per table unit
-BALL_RADIUS = 0.481  # table units, measured in your recordings
+BALL_RADIUS = 0.5  # table units: the ball is 1 unit across
 BALL_E = 0.95  # ball-to-ball restitution: not fitted yet
 ROLL_A = 0.5  # rolling slow-down in shot_power's time unit
-SLIDE_A = 0.5 * sp.SLIDE  # sliding slow-down
 STOP_V = 0.05
 MAX_HITS = 30
 SKIN = 0.01  # Box2D's own contact margin (Box2D units)
+
+# When a ball drops, fitted to recorded pocket shots. "off" is how far the ball's line passes
+# from the pocket centre (table units); "angle" is measured from straight into the pocket.
+SIDE_OFF = 0.55  # middle pocket
+SIDE_ANGLE = 20.0  # degrees
+CORNER_OFF = 0.45  # corner pocket
+CORNER_SPEED = 26.0  # faster than this rattles out of a corner
+_AXES = ((-1, -1), (0, -1), (1, -1), (-1, 1), (0, 1), (1, 1))
+
+
+def _load_box2d_calibration():
+    """Load values saved by calibrate_box2d.py after shot_power has loaded."""
+    global ROLL_A, BALL_E
+    path = Path(__file__).with_name("box2d_calibration.json")
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text())
+        ROLL_A = float(data.get("ROLL_A", ROLL_A))
+        BALL_E = float(data.get("BALL_E", BALL_E))
+        # Cushion and sliding parameters are shared with shot_power, but this file
+        # takes precedence so Box2D uses exactly the values it was calibrated with.
+        for name in ("SLIDE", "E0", "E1", "E2", "GRIP", "GRIP1"):
+            if name in data:
+                setattr(sp, name, float(data[name]))
+    except (OSError, ValueError, TypeError) as exc:
+        import logging
+        logging.getLogger("pool_aim").warning("Box2D calibration ignored: %s", exc)
+
+
+_load_box2d_calibration()
 
 
 class _Ball:
@@ -37,6 +69,7 @@ class _Ball:
         self.hits = 0
         self.pocket = None
         self.alive = True
+        self.near = {}  # pocket index -> will it drop, decided as the ball arrives
         self.start = (body.position[0] / SCALE, body.position[1] / SCALE)
 
     @property
@@ -63,13 +96,15 @@ class _Contacts(b2ContactListener):
 
 def _cloth(v, q, dt):
     """One time step on the cloth. Returns (new velocity, new roll)."""
+    # Read SLIDE dynamically: calibration may update sp.SLIDE after this module loads.
+    slide_a = 0.5 * sp.SLIDE
     sx, sy = v[0] - q[0], v[1] - q[1]
     slip = math.hypot(sx, sy)
     if slip > 1e-6:  # sliding: friction pushes against the slip, so the path curves
-        t = min(dt, slip / (3.5 * SLIDE_A))
+        t = min(dt, slip / (3.5 * slide_a))
         ux, uy = sx / slip, sy / slip
-        v = (v[0] - SLIDE_A * t * ux, v[1] - SLIDE_A * t * uy)
-        q = (q[0] + 2.5 * SLIDE_A * t * ux, q[1] + 2.5 * SLIDE_A * t * uy)
+        v = (v[0] - slide_a * t * ux, v[1] - slide_a * t * uy)
+        q = (q[0] + 2.5 * slide_a * t * ux, q[1] + 2.5 * slide_a * t * uy)
         if t == dt:
             return v, q
         q, dt = v, dt - t  # started rolling during this step
@@ -183,14 +218,34 @@ def simulate(balls, width, height, pockets=(), capture=0.0, radius=BALL_RADIUS):
             speed = math.hypot(*ball.v)
             ball.path.append((x, y, speed, ball.name in hit))
             for k, p in enumerate(pockets):
-                if math.dist(p, ball.start) <= capture:
+                d = math.dist(p, (x, y))
+                if d > 1.8 or capture <= 0:
+                    ball.near.pop(k, None)
+                    continue
+                if math.dist(p, ball.start) <= capture or speed < 1e-6:
                     continue  # starting beside this pocket
-                reach = min(capture, sp.SIDE_CAPTURE) if k in (1, 4) else capture
-                if math.dist(p, (x, y)) <= reach:
+                ux, uy = ball.v[0] / speed, ball.v[1] / speed
+                if k not in ball.near:
+                    ball.near[k] = _drops(k, p, x, y, ux, uy, speed)
+                # potted once it is close, or as it passes the centre
+                if ball.near[k] and (d <= 0.9 or (p[0] - x) * ux + (p[1] - y) * uy <= 0):
                     ball.pocket, ball.alive = k, False
                     ball.body.active = False
                     break
     return state, collisions
+
+
+def _drops(k, pocket, x, y, ux, uy, speed):
+    """Would a ball at (x, y) heading (ux, uy) go into pocket k?"""
+    ax, ay = _AXES[k]
+    n = math.hypot(ax, ay)
+    cos = (ux * ax + uy * ay) / n
+    if cos <= 0:  # not heading in
+        return False
+    off = abs(ux * (pocket[1] - y) - uy * (pocket[0] - x))
+    if k in (1, 4):
+        return off <= SIDE_OFF and math.degrees(math.acos(min(1.0, cos))) <= SIDE_ANGLE
+    return off <= CORNER_OFF and speed <= CORNER_SPEED
 
 
 def _simplify(path, tol=0.02):

@@ -307,7 +307,10 @@ class ShotRecorder(QtCore.QObject):
             self._warm.start()
 
     def press_r(self):
-        if not self.o.flags["recorder"]:
+        if not self.o.flags["recorder"] or self.o.continuous.active:
+            return
+        if self.o.continuous.working or not self.o.continuous._jobs.empty():
+            self.o.toast("Still analysing the V shots, wait a moment")
             return
         # one key press can arrive twice (overlay + global key)
         now = time.monotonic()

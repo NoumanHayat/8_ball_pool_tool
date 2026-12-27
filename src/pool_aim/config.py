@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 MAX_CONFIG_BYTES = 64 * 1024
-TOGGLE_KEYS = ("lines", "single", "bank", "double_bank", "ghost", "hud", "animate", "snap")
+TOGGLE_KEYS = ("lines", "single", "bank", "double_bank", "ghost", "hud", "snap")
 MAX_COORD = 20000.0  # generous upper bound for any screen coordinate
 
 
