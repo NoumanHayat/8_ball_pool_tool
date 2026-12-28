@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
+from . import table_shape
+
 Point = tuple[float, float]
 # (left, top, right, bottom)
 Rect = tuple[float, float, float, float]
@@ -36,44 +38,49 @@ def clamp_to_rect(pt: Point, rect: Rect) -> Point:
 def bank_segments(
     start: Point, direction: Point, rect: Rect, max_banks: int = 2, bounce: float = 1.0
 ) -> list[tuple[Point, Point]]:
-    """Trace a ray from ``start`` bouncing off the rails of ``rect``.
+    """Trace a ball from ``start`` off the cushions and pocket jaws.
 
-    ``direction`` need not be normalised but must be finite and non-zero.
-    Returns one ``(from, to)`` segment per rail hit. ``bounce`` is the share of the speed ACROSS the rail that
-    survives a hit (1.0 = mirror reflection; less than 1 makes the ball leave closer to the rail).
+    ``rect`` is where the ball CENTRE meets the straight rails (31 table units wide). ``direction``
+    need not be normalised but must be finite and non-zero. Returns one ``(from, to)`` segment per
+    hit; the last one ends in a pocket if the ball drops. ``bounce`` is the share of the speed ACROSS
+    the rail that survives a hit (1.0 = mirror reflection).
     """
     vx, vy = direction
     if not (math.isfinite(vx) and math.isfinite(vy)) or (vx == 0 and vy == 0):
         return []
     left, top, right, bottom = rect
-    cx, cy = start
+    radius = (right - left) / 62
+    if radius <= 0 or bottom <= top:
+        return []
+    cushion = (left - radius, top - radius, right + radius, bottom + radius)
+    walls = table_shape.walls(cushion)
+    step = radius / 5
+    norm = math.hypot(vx, vy)
+    vx, vy = vx / norm, vy / norm
+    x, y = start
+    anchor = (x, y)
     segments: list[tuple[Point, Point]] = []
-    for _ in range(max(0, max_banks)):
-        # already on a rail and heading out of the table: reflect first
-        if (cx <= left + _EPS and vx < 0) or (cx >= right - _EPS and vx > 0):
-            vx = -vx
-        if (cy <= top + _EPS and vy < 0) or (cy >= bottom - _EPS and vy > 0):
-            vy = -vy
-        candidates: list[tuple[float, str]] = []
-        if vx > 0:
-            candidates.append(((right - cx) / vx, "x"))
-        elif vx < 0:
-            candidates.append(((left - cx) / vx, "x"))
-        if vy > 0:
-            candidates.append(((bottom - cy) / vy, "y"))
-        elif vy < 0:
-            candidates.append(((top - cy) / vy, "y"))
-        valid = [c for c in candidates if c[0] > _EPS]
-        if not valid:
+    hits = 0
+    for _ in range(int(400 * (right - left) / step) // 10):
+        if hits >= max(0, max_banks):
             break
-        t, axis = min(valid, key=lambda c: c[0])
-        hit = (cx + vx * t, cy + vy * t)
-        segments.append(((cx, cy), hit))
-        if axis == "x":
-            vx = -vx * bounce
-        else:
-            vy = -vy * bounce
-        cx, cy = hit
+        normal = table_shape.rail_hit(x, y, vx, vy, walls, radius)
+        if normal is not None:
+            nx, ny = normal
+            if dist(anchor, (x, y)) > _EPS:
+                segments.append((anchor, (x, y)))
+                anchor = (x, y)
+                hits += 1
+                if hits >= max_banks:
+                    break
+            vn = vx * nx + vy * ny
+            vx, vy = vx - (1 + bounce) * vn * nx, vy - (1 + bounce) * vn * ny
+            norm = math.hypot(vx, vy) or 1.0
+            vx, vy = vx / norm, vy / norm
+        x, y = x + vx * step, y + vy * step
+        if table_shape.pocket_at((x, y), cushion) is not None:
+            segments.append((anchor, (x, y)))
+            break
     return segments
 
 

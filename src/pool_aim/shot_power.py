@@ -21,6 +21,8 @@ import logging
 import math
 from pathlib import Path
 
+from . import table_shape
+
 RULER = 32.0
 ROLL_DECEL = 1.39  # units / s^2, measured from your screen recordings
 SPEED_TO_UNITS_PER_S = math.sqrt(2 * ROLL_DECEL)
@@ -29,7 +31,7 @@ E0 = 1.15919
 E1 = 0.01334
 E2 = 0.15848
 GRIP = 0.06769
-GRIP1 = 0.25337
+GRIP1 = 0.24
 SPIN_N = 1.02900
 SPIN_T = 1.00806
 START_ROLL = 0.05719
@@ -46,8 +48,7 @@ RAIL_R = 0.0
 RAIL_T = 0.0
 RAIL_B = 0.0
 BOUNCE = 0.738
-# Side (middle) pockets take the ball only when its centre passes this close, in table units.
-SIDE_CAPTURE = 0.93
+BALL_RADIUS = 0.5  # table units: the ball is 1 unit across
 
 # (power %, speed v). Above 100 = cue pulled past the 100 mark.
 # Refitted 26 Dec 2026 to 111 recorded training shots. No shots below 10 %: those rows are scaled, not measured.
@@ -77,95 +78,112 @@ def distance(percent: float) -> float:
     return speed(percent) ** 2
 
 
-def simulate(start, direction, v0, width, height, start_roll=START_ROLL, curve_steps=10, max_hits=30):
+def cloth(v, q, dt):
+    """One time step on the cloth. Returns (new velocity, new roll)."""
+    slide_a = 0.5 * SLIDE
+    sx, sy = v[0] - q[0], v[1] - q[1]
+    slip = math.hypot(sx, sy)
+    if slip > 1e-6:  # sliding: friction pushes against the slip, so the path curves
+        t = min(dt, slip / (3.5 * slide_a))
+        ux, uy = sx / slip, sy / slip
+        v = (v[0] - slide_a * t * ux, v[1] - slide_a * t * uy)
+        q = (q[0] + 2.5 * slide_a * t * ux, q[1] + 2.5 * slide_a * t * uy)
+        if t == dt:
+            return v, q
+        q, dt = v, dt - t  # started rolling during this step
+    speed = math.hypot(*v)
+    if speed <= 0.5 * dt:
+        return (0.0, 0.0), (0.0, 0.0)
+    k = (speed - 0.5 * dt) / speed
+    v = (v[0] * k, v[1] * k)
+    return v, v
+
+
+def bounce_off(v, q, side, nx, ny):
+    """Fitted cushion response. (nx, ny) points into the rail or jaw. Returns (velocity, roll, side)."""
+    vx, vy = v
+    qx, qy = q
+    tx, ty = -ny, nx
+    vn, vt = vx * nx + vy * ny, vx * tx + vy * ty
+    qn, qt = qx * nx + qy * ny, qx * tx + qy * ty
+    rest = max(0.2, min(1.0, E0 - E1 * abs(vn) + E2 * vn * vn * 1e-3))
+    rub = vt + side
+    new_vn = min(-rest * vn + (KICK_N + KICK1 * (abs(vn) - 15) / 100) * qn, -1e-3)
+    new_vt = vt - max(0.0, GRIP + GRIP1 * (abs(vn) - 15) / 100) * rub + KICK_T * qt
+    side = side * SIDE_KEEP - SIDE * rub
+    new_qn = SPIN_N * qn + ROLL_FROM_N * vn
+    new_qt = SPIN_T * qt + ROLL_FROM_T * vt
+    return (
+        (new_vn * nx + new_vt * tx, new_vn * ny + new_vt * ty),
+        (new_qn * nx + new_qt * tx, new_qn * ny + new_qt * ty),
+        side,
+    )
+
+
+def table_for(width, height):
+    """(cushion rect, wall segments) for a box in which the ball CENTRE bounces."""
+    r = BALL_RADIUS
+    cushion = (RAIL_L - r, RAIL_T - r, width + RAIL_R + r, height + RAIL_B + r)
+    return cushion, table_shape.walls(cushion)
+
+
+def simulate(start, direction, v0, width, height, start_roll=START_ROLL, max_hits=30, potted=None):
     """Path inside a box of ``width`` x ``height`` table units, origin at its top-left corner.
 
-    Returns a list of (x, y, speed, hit) points. ``hit`` is True where the ball meets a cushion.
+    The box is where the ball centre meets the straight rails; at the pockets the mouths are open
+    and the angled jaws are solid. Returns a list of (x, y, speed, hit) points. ``hit`` is True
+    where the ball meets a cushion or jaw. If the ball drops, its pocket index is added to ``potted``.
     """
-    slide_a = 0.5 * SLIDE
     x, y = start
     dx, dy = direction
     n = math.hypot(dx, dy)
     if n < 1e-9 or v0 <= 0:
         return [(x, y, 0.0, False)]
-    vx, vy = dx / n * v0, dy / n * v0
-    qx, qy = start_roll * vx, start_roll * vy  # roll
+    v = (dx / n * v0, dy / n * v0)
+    q = (start_roll * v[0], start_roll * v[1])  # roll
     side = 0.0  # side spin
+    cushion, walls = table_for(width, height)
     path = [(x, y, v0, False)]
     hits = 0
-    for _ in range(4 * max_hits):
-        sx, sy = vx - qx, vy - qy
-        slip = math.hypot(sx, sy)
-        sliding = slip > 1e-6
-        if sliding:
-            duration = slip / (3.5 * slide_a)
-            ax, ay = -slide_a * sx / slip, -slide_a * sy / slip
-        else:
-            v = math.hypot(vx, vy)
-            if v < 1e-6:
-                break
-            duration = v / 0.5
-            ax, ay = -0.5 * vx / v, -0.5 * vy / v
-
-        t, wall = duration, None
-        for axis, pos, vel, acc, size in (("x", x, vx, ax, (RAIL_L, width + RAIL_R)), ("y", y, vy, ay, (RAIL_T, height + RAIL_B))):
-            for side_i, edge in enumerate(size):
-                a, c = 0.5 * acc, pos - edge
-                if abs(a) < 1e-12:
-                    roots = (-c / vel,) if vel else ()
-                else:
-                    disc = vel * vel - 4 * a * c
-                    if disc < 0:
-                        continue
-                    r = math.sqrt(disc)
-                    roots = ((-vel - r) / (2 * a), (-vel + r) / (2 * a))
-                for root in roots:
-                    if 1e-9 < root < t:
-                        v_then = vel + acc * root
-                        if (v_then < 0) if side_i == 0 else (v_then > 0):
-                            t, wall = root, axis
-
-        steps = curve_steps if sliding else 1
-        for i in range(1, steps + 1):
-            u = t * i / steps
-            px = min(max(x + vx * u + 0.5 * ax * u * u, min(RAIL_L, x)), max(width + RAIL_R, x))
-            py = min(max(y + vy * u + 0.5 * ay * u * u, min(RAIL_T, y)), max(height + RAIL_B, y))
-            path.append((px, py, math.hypot(vx + ax * u, vy + ay * u), wall is not None and i == steps))
-        x, y = path[-1][0], path[-1][1]
-        vx += ax * t
-        vy += ay * t
-        if sliding:
-            qx -= 2.5 * ax * t
-            qy -= 2.5 * ay * t
-            if wall is None:
-                qx, qy = vx, vy
-        else:
-            qx, qy = vx, vy
-            if wall is None:
-                break
-        if wall is None:
-            continue
-
-        hits += 1
+    for _ in range(20000):
+        fast = math.hypot(*v)
+        if fast < 0.05:
+            break
+        dt = min(0.02, 0.1 / fast)  # never move more than 0.1 units in one step
+        new_v, new_q = cloth(v, q, dt)
+        x += (v[0] + new_v[0]) / 2 * dt
+        y += (v[1] + new_v[1]) / 2 * dt
+        v, q = new_v, new_q
+        normal = table_shape.rail_hit(x, y, v[0], v[1], walls, BALL_RADIUS)
+        if normal is not None:
+            v, q, side = bounce_off(v, q, side, *normal)
+            hits += 1
+        path.append((x, y, math.hypot(*v), normal is not None))
+        pocket = table_shape.pocket_at((x, y), cushion)
+        if pocket is not None:
+            if potted is not None:
+                potted.append(pocket)
+            break
         if hits >= max_hits:
             break
-        if wall == "x":
-            nx, ny = (-1.0 if x < width / 2 else 1.0), 0.0
-        else:
-            nx, ny = 0.0, (-1.0 if y < height / 2 else 1.0)
-        tx, ty = -ny, nx
-        vn, vt = vx * nx + vy * ny, vx * tx + vy * ty
-        qn, qt = qx * nx + qy * ny, qx * tx + qy * ty
-        rest = max(0.2, min(1.0, E0 - E1 * abs(vn) + E2 * vn * vn * 1e-3))
-        rub = vt + side
-        new_vn = min(-rest * vn + (KICK_N + KICK1 * (abs(vn) - 15) / 100) * qn, -1e-3)
-        new_vt = vt - max(0.0, GRIP + GRIP1 * (abs(vn) - 15) / 100) * rub + KICK_T * qt
-        side = side * SIDE_KEEP - SIDE * rub
-        new_qn = SPIN_N * qn + ROLL_FROM_N * vn
-        new_qt = SPIN_T * qt + ROLL_FROM_T * vt
-        vx, vy = new_vn * nx + new_vt * tx, new_vn * ny + new_vt * ty
-        qx, qy = new_qn * nx + new_qt * tx, new_qn * ny + new_qt * ty
     return path
+
+
+def thin(path, tol=0.02):
+    """Drop points on straight stretches; keep curves, cushion hits and both ends."""
+    out, anchor, skipped = [path[0]], path[0], []
+    for i in range(1, len(path) - 1):
+        nxt = path[i + 1]
+        skipped.append(path[i])
+        dx, dy = nxt[0] - anchor[0], nxt[1] - anchor[1]
+        length = math.hypot(dx, dy) or 1e-9
+        off = max(abs(dx * (p[1] - anchor[1]) - dy * (p[0] - anchor[0])) / length for p in skipped)
+        if path[i][3] or off > tol or len(skipped) > 40:
+            anchor, skipped = path[i], []
+            out.append(anchor)
+    if len(path) > 1:
+        out.append(path[-1])
+    return out
 
 
 def predict(start, direction, length_px, rect, unit_px, pockets=(), capture=0.0, start_roll=START_ROLL):
@@ -173,40 +191,29 @@ def predict(start, direction, length_px, rect, unit_px, pockets=(), capture=0.0,
 
     rect     (left, top, right, bottom) where the ball CENTRE bounces
     unit_px  pixels per table unit (cushion width / 32)
-    pockets  pocket centres; the path ends where it comes within ``capture`` px of one
+    pockets, capture  unused: pockets now come from the table shape (table_shape.py)
 
     Returns (segments, speeds, bounce_indices, pocket_index_or_None). ``speeds[i]`` is (at start, at end)
     of segment i, and ``bounce_indices`` holds the segments that end on a cushion.
     """
     left, top, right, bottom = rect
     v0 = math.sqrt(max(0.0, length_px) / unit_px)
-    raw = simulate(
+    potted: list[int] = []
+    raw = thin(simulate(
         ((start[0] - left) / unit_px, (start[1] - top) / unit_px),
-        direction, v0, (right - left) / unit_px, (bottom - top) / unit_px, start_roll,
-    )
+        direction, v0, (right - left) / unit_px, (bottom - top) / unit_px, start_roll, potted=potted,
+    ))
     pts = [(left + x * unit_px, top + y * unit_px) for x, y, _, _ in raw]
     segments, speeds, bounces = [], [], set()
     for i in range(1, len(raw)):
         a, b = pts[i - 1], pts[i]
-        abx, aby = b[0] - a[0], b[1] - a[1]
-        l2 = abx * abx + aby * aby
-        if l2 < 1e-9:
+        if math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-3:
             continue
-        for k, p in enumerate(pockets):
-            if math.hypot(p[0] - pts[0][0], p[1] - pts[0][1]) <= capture:
-                continue  # starting beside this pocket
-            u = max(0.0, min(1.0, ((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / l2))
-            near = (a[0] + abx * u, a[1] + aby * u)
-            reach = min(capture, SIDE_CAPTURE * unit_px) if k in (1, 4) else capture
-            if math.hypot(p[0] - near[0], p[1] - near[1]) <= reach:
-                segments.append((a, near))
-                speeds.append((raw[i - 1][2], raw[i][2]))
-                return segments, speeds, bounces, k
         segments.append((a, b))
         speeds.append((raw[i - 1][2], raw[i][2]))
         if raw[i][3]:
             bounces.add(len(segments) - 1)
-    return segments, speeds, bounces, None
+    return segments, speeds, bounces, potted[0] if potted else None
 
 
 def trim(segments, length, pocket_radius=0.0):
@@ -233,7 +240,7 @@ def _load_calibration():
     try:
         data = json.loads(path.read_text())
         speeds = [(float(p), float(v)) for p, v in data.pop("SPEEDS")]
-        values = {k: float(v) for k, v in data.items() if k.isupper() and k in globals()}
+        values = {k: float(v) for k, v in data.items() if k.isupper() and k in globals() and not k.startswith("RAIL_")}
     except (OSError, ValueError, KeyError, TypeError) as ex:
         logging.getLogger("pool_aim").warning("calibration.json ignored: %s", ex)
         return

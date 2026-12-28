@@ -96,6 +96,7 @@ SIZING = {
     # Drawing / interaction
     "corner_radius": 22.0,
     "border_width": 3,
+    "show_hit_line": True,  # yellow dashed line 0.5 ball inside the cushions and jaws
     "line_thickness": 3,
     "handle_radius": 12.0,
     "grip_size": 10,
@@ -112,9 +113,9 @@ DEFAULT_FLAGS = {
     "hud": False,
     "ball_detect": True,
     "yolo_detect": True,
-    "react_shot": False,
+    "react_shot": True,
     "hide_circles": False,
-    "power_box": True,
+    "power_box": False,
     "recorder": False,
 }
 FLAG_LABELS = [
@@ -1515,6 +1516,11 @@ class Overlay(QtWidgets.QWidget):
             painter.drawPolyline(QtGui.QPolygonF([_pt(q) for q in chain]))
         for x, y, radius in table_shape.pockets(cushion):
             painter.drawEllipse(QtCore.QPointF(x, y), radius, radius)
+
+        if SIZING["show_hit_line"]:  # yellow = where the ball CENTRE is when it hits a cushion or jaw
+            painter.setPen(QtGui.QPen(QtGui.QColor(255, 230, 0), 1, QtCore.Qt.DashLine))
+            for line in table_shape.hit_lines(cushion, self.ball_radius):
+                painter.drawPolyline(QtGui.QPolygonF([_pt(q) for q in line]))
 
         # Pocket lines from marker
         if self.flags["lines"]:

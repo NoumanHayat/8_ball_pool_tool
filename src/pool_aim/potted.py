@@ -1,3 +1,4 @@
+
 """Potted cue ball: in practice mode it reappears at the table centre, which looks like a jump.
 
 The path is cut where the ball entered the pocket, and the shot gets ball_lost=True and pocket=0..5,
@@ -92,4 +93,4 @@ def main(folder):
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
-    main(sys.argv[1])
+    main(sys.argv[1]) 

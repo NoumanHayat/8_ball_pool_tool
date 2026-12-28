@@ -1,3 +1,4 @@
+
 """Compare recorded shots with the prediction and improve shot_power's values.
 
 Run from the project folder:
@@ -33,7 +34,7 @@ LIMITS = {
     "E0": (.8, 1.6), "E1": (0, .05), "E2": (0, .6), "GRIP": (0, .4), "GRIP1": (0, .8),
     "SPIN_N": (.5, 1.6), "SPIN_T": (.5, 1.6), "SLIDE": (5, 30), "SIDE": (0, 1.6), "SIDE_KEEP": (0, 1),
     "ROLL_FROM_N": (-1.5, 0), "ROLL_FROM_T": (-1, .5), "KICK_N": (-.3, .6), "KICK_T": (-.3, .3),
-    "KICK1": (-.3, .3), "RAIL_L": (-.6, .3), "RAIL_R": (-.6, .3), "RAIL_T": (-.6, .3), "RAIL_B": (-.6, .3),
+    "KICK1": (-.3, .3),
 }
 NAMES = list(LIMITS)
 KNOTS = [10, 35, 60, 85, 101.3]  # power points where the speed table is corrected
@@ -42,7 +43,11 @@ BASE_SPEEDS = list(sp.SPEEDS)
 
 def load_shots():
     shots = []
+    only = FOLDER / "calibration_ids.txt"  # if present, only these shots are used
+    ids = set(only.read_text().split()) if only.exists() else None
     for f in sorted(FOLDER.glob("shot_*.json")):
+        if ids is not None and f.stem not in ids:
+            continue
         r = json.loads(f.read_text())
         if r.get("power") is None or r.get("ball_lost") or len(r.get("path", [])) <= 10:
             continue
@@ -130,7 +135,7 @@ def main(check_only=False):
         print("No usable shots in", FOLDER)
         return
 
-    last = max(shots, key=lambda r: r["time"])
+    last = max(shots, key=lambda r: r["id"])
     path, end, dist = errors(last)
     print(f"Last shot ({last['id']}, power {last['power']}): path error {path:.2f}, "
           f"stop error {end:.2f}, travel error {dist:.1f} %")
