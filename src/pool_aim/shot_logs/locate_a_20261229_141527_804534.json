@@ -1,0 +1,94 @@
+{
+ "key": "a",
+ "time": "2026-12-29T14:15:27.804588",
+ "speed_percent": 5.62,
+ "table": [
+  273.25,
+  260.25,
+  926.75,
+  587.25
+ ],
+ "ball_radius": 10.2109375,
+ "flags": {
+  "lines": false,
+  "single": false,
+  "bank": true,
+  "double_bank": false,
+  "three_line": false,
+  "pocket_glow": false,
+  "ghost": false,
+  "hud": false,
+  "ball_detect": true,
+  "yolo_detect": true,
+  "react_shot": false,
+  "hide_circles": false,
+  "power_box": true,
+  "recorder": false,
+  "all_balls": true,
+  "predict_off": true
+ },
+ "C": [
+  844.4999084472656,
+  494.4298629760742
+ ],
+ "A": [
+  726.7074146088879,
+  405.3820038706755
+ ],
+ "T": [
+  734.8,
+  347.7
+ ],
+ "balls": [
+  {
+   "name": "black ball",
+   "x": 577.3257751464844,
+   "y": 470.9630432128906
+  },
+  {
+   "name": "cue ball",
+   "x": 844.4999084472656,
+   "y": 494.4298629760742
+  }
+ ],
+ "guide": {
+  "ghost": [
+   917.09326171875,
+   512.0610961914062
+  ]
+ },
+ "predicted": [
+  {
+   "name": "black ball",
+   "path": [
+    [
+     577.3257751464844,
+     470.9630432128906
+    ],
+    [
+     577.3257751464844,
+     470.9630432128906
+    ]
+   ],
+   "potted": false
+  },
+  {
+   "name": "cue ball",
+   "path": [
+    [
+     844.4999084472656,
+     494.4298629760742
+    ],
+    [
+     845.2621197333324,
+     494.6149863288107
+    ],
+    [
+     889.1191284489582,
+     505.266831352421
+    ]
+   ],
+   "potted": false
+  }
+ ]
+}

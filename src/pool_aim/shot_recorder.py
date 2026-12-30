@@ -1,9 +1,9 @@
-"""Shot recorder: tracks the cue ball for one shot and measures every cushion hit.
+"""Shot recorder: tracks the cue ball and every detected object ball in one shot.
 
-Menu -> "Shot recorder" ON, press R, shoot. During the shot it only takes pictures. When the power
-bar comes back (with the power box off: when the table stops changing) it then finds the cue ball in
-every picture with best.pt, which takes a while. All pictures are kept in recordings/debug_frames.
-Each shot is saved as JSON (full path) and one row per cushion hit is added to bounces.csv.
+Menu -> "Shot recorder" ON, press R, shoot. During the shot it only takes pictures. After the
+shot it detects all balls in each picture with best.pt and links detections into per-ball paths.
+Debug pictures with ball IDs are kept in recordings/debug_frames. Each shot is saved as JSON;
+the legacy top-level cue-ball path remains available to calibrate.py.
 
 Angles are measured from the line PERPENDICULAR to the cushion: 0 = straight in,
 80 = almost sliding along it.  Speeds are in ruler units per second (32 units = table width).
@@ -307,10 +307,7 @@ class ShotRecorder(QtCore.QObject):
             self._warm.start()
 
     def press_r(self):
-        if not self.o.flags["recorder"] or self.o.continuous.active:
-            return
-        if self.o.continuous.working or not self.o.continuous._jobs.empty():
-            self.o.toast("Still analysing the V shots, wait a moment")
+        if not self.o.flags["recorder"]:
             return
         # one key press can arrive twice (overlay + global key)
         now = time.monotonic()
@@ -473,24 +470,34 @@ class ShotRecorder(QtCore.QObject):
             if found is None:
                 self._done.emit(None, "ball movement not found, see recordings/debug_frames")
                 return
-            samples, lost = found
+            samples, lost, ball_tracks = found
             samples = [(t, x / scale, y / scale) for t, x, y in samples]
-            self._done.emit((samples, rect, radius, lost), "")
+            for track in ball_tracks:
+                track["samples"] = [(t, x / scale, y / scale) for t, x, y in track["samples"]]
+            self._done.emit((samples, rect, radius, lost, ball_tracks), "")
         except Exception as ex:  # noqa: BLE001
             log.exception("Recorder failed")
             self._done.emit(None, str(ex))
 
     def _analyse(self, shots, r_px, ball, stop):
-        """Find the cue ball in every picture. Returns ([(time, x, y)], ball_lost) or None."""
+        """Track the cue ball AND every detected object ball through the shot."""
         import cv2
 
         folder = FOLDER / "debug_frames"
         folder.mkdir(parents=True, exist_ok=True)
         for old in folder.glob("*.jpg"):
             old.unlink()
+
         use_ai = bool(self.o.flags["yolo_detect"]) and vision.yolo_available()
-        points, prev, p, last_jpg, missed = [], ball, None, None, 0
-        self._model_hits = 0  # pictures (not counting repeats) where best.pt found the ball
+        cue_points, cue_prev, cue_last_jpg, cue_missed = [], ball, None, 0
+        self._model_hits = 0
+        # Each track is one physical ball. Greedy motion-predicted matching keeps IDs
+        # stable across frames, including brief detector misses and ball collisions.
+        tracks = []
+        next_id = 1
+        allowed = set(getattr(vision, "BALL_CLASSES", ()))
+        allowed.update({"cue ball", "solid ball", "stripe ball", "black ball", "solid", "stripe"})
+
         for i, (at, jpg) in enumerate(shots):
             if stop.is_set():
                 return None
@@ -498,43 +505,146 @@ class ShotRecorder(QtCore.QObject):
                 self._progress.emit(i, len(shots))
             data = jpg.tobytes()
             img = cv2.imdecode(jpg, cv2.IMREAD_COLOR)
-            if data != last_jpg:  # the same picture gives the same answer
-                last_jpg = data
-                p = self._find_one(np.ascontiguousarray(img[:, :, ::-1]), r_px, prev, use_ai)
-            if p is None:
-                missed += 1
+            rgb = np.ascontiguousarray(img[:, :, ::-1])
+            dets = vision.detect_objects(rgb, conf=0.1, imgsz=1280) if use_ai and data != cue_last_jpg else []
+            if data != cue_last_jpg:
+                cue_last_jpg = data
+                p = self._find_one(rgb, r_px, cue_prev, use_ai, dets=dets)
             else:
-                missed, prev = 0, p
-                points.append((at, p[0], p[1]))
-                cv2.circle(img, (int(p[0]), int(p[1])), int(r_px * 1.6), (0, 0, 255), 2)
+                p = cue_points[-1][1:] if cue_points else None
+
+            if p is None:
+                cue_missed += 1
+            else:
+                cue_missed = 0
+                cue_prev = p
+                cue_points.append((at, p[0], p[1]))
+
+            # Keep all genuine ball detections, not just the white cue ball.
+            found = []
+            if use_ai:
+                for d in dets:
+                    name = d.name.replace("_", " ").lower()
+                    if name not in allowed:
+                        continue
+                    if not (r_px <= max(d.w, d.h) <= 4.4 * r_px):
+                        continue
+                    if not (0 <= d.cx < rgb.shape[1] and 0 <= d.cy < rgb.shape[0]):
+                        continue
+                    # The model can label the cue ball as a stripe/solid. White pixels
+                    # in the centre are a useful cue-ball hint, but do not discard it.
+                    found.append({"name": name, "x": float(d.cx), "y": float(d.cy),
+                                  "conf": float(d.conf), "cue": name == "cue ball" or
+                                  (name in ("stripe", "solid", "stripe ball", "solid ball") and
+                                   white_share(rgb, (d.cx, d.cy), r_px) > 0.78)})
+
+            # Merge duplicate/overlapping model boxes for the same physical ball.
+            found.sort(key=lambda q: -q["conf"])
+            unique = []
+            for d in found:
+                if all(math.dist((d["x"], d["y"]), (q["x"], q["y"])) > 1.15 * r_px for q in unique):
+                    unique.append(d)
+
+            # Match detections to recent tracks using predicted positions.
+            pairs = []
+            for ti, tr in enumerate(tracks):
+                dt = at - tr["last_t"]
+                vx = vy = 0.0
+                if dt < 0.25 and len(tr["samples"]) >= 2:
+                    a, b = tr["samples"][-2:]
+                    span = max(1e-4, b[0] - a[0])
+                    vx, vy = (b[1] - a[1]) / span, (b[2] - a[2]) / span
+                pred = (tr["last_x"] + vx * dt, tr["last_y"] + vy * dt)
+                limit = min(12 * r_px, 4 * r_px + math.hypot(vx, vy) * max(dt, 0.0) * 1.5)
+                for di, d in enumerate(unique):
+                    dist = math.dist(pred, (d["x"], d["y"]))
+                    if dist <= limit:
+                        # A cue-class match is a small preference, not a hard identity rule.
+                        penalty = 0.0 if tr["is_cue"] == d["cue"] else 0.35 * r_px
+                        pairs.append((dist + penalty, ti, di))
+            pairs.sort()
+            used_t, used_d = set(), set()
+            for _, ti, di in pairs:
+                if ti in used_t or di in used_d:
+                    continue
+                tr, d = tracks[ti], unique[di]
+                tr["samples"].append((at, d["x"], d["y"]))
+                tr["last_t"], tr["last_x"], tr["last_y"] = at, d["x"], d["y"]
+                tr["conf_sum"] += d["conf"]
+                if d["cue"]:
+                    tr["is_cue"] = True
+                if tr["class"] in ("ball", "unknown"):
+                    tr["class"] = d["name"]
+                used_t.add(ti); used_d.add(di)
+            for di, d in enumerate(unique):
+                if di in used_d:
+                    continue
+                tracks.append({"id": next_id, "class": d["name"], "is_cue": d["cue"],
+                               "samples": [(at, d["x"], d["y"])], "last_t": at,
+                               "last_x": d["x"], "last_y": d["y"], "conf_sum": d["conf"]})
+                next_id += 1
+
+            # Debug frames: cue red; other detected balls green; labels show track IDs.
+            for tr in tracks:
+                if at - tr["last_t"] > 0.05:
+                    continue
+                colour = (0, 0, 255) if tr["is_cue"] else (0, 220, 0)
+                cv2.circle(img, (int(tr["last_x"]), int(tr["last_y"])), int(r_px * 1.3), colour, 2)
+                cv2.putText(img, ("C" if tr["is_cue"] else "B") + str(tr["id"]),
+                            (int(tr["last_x"] + r_px), int(tr["last_y"])),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, colour, 1, cv2.LINE_AA)
             cv2.imwrite(str(folder / f"{i:04d}_{int((at - shots[0][0]) * 1000):05d}ms.jpg"), img)
-        # drop single wrong detections: far from the picture before AND the one after
-        keep = [q for i, q in enumerate(points)
-                if not (0 < i < len(points) - 1
-                        and min(math.dist(q[1:], points[i - 1][1:]), math.dist(q[1:], points[i + 1][1:])) > 8 * r_px
-                        and math.dist(points[i - 1][1:], points[i + 1][1:]) < 8 * r_px)]
-        # the shot starts when the ball LEAVES its start place, so it must be seen there first:
-        # a wrong detection before that is ignored
+
+        # Remove isolated one-frame tracks and one-frame jumps.
+        ball_tracks = []
+        for tr in tracks:
+            samples = tr["samples"]
+            if not samples:
+                continue
+            clean = [samples[0]]
+            for j in range(1, len(samples) - 1):
+                q = samples[j]
+                if min(math.dist(q[1:], samples[j - 1][1:]),
+                       math.dist(q[1:], samples[j + 1][1:])) > 8 * r_px and \
+                        math.dist(samples[j - 1][1:], samples[j + 1][1:]) < 8 * r_px:
+                    continue
+                clean.append(q)
+            clean.append(samples[-1])
+            distance = sum(math.dist(a[1:], b[1:]) for a, b in zip(clean, clean[1:]))
+            ball_tracks.append({"ball_id": tr["id"], "class": tr["class"],
+                                "is_cue_ball": bool(tr["is_cue"]), "samples": clean,
+                                "moving": distance > 0.5 * r_px,
+                                "detections": len(clean)})
+
+        # Preserve the original cue-ball path as the top-level record for calibrate.py.
+        keep = [q for i, q in enumerate(cue_points)
+                if not (0 < i < len(cue_points) - 1
+                        and min(math.dist(q[1:], cue_points[i - 1][1:]),
+                                math.dist(q[1:], cue_points[i + 1][1:])) > 8 * r_px
+                        and math.dist(cue_points[i - 1][1:], cue_points[i + 1][1:]) < 8 * r_px)]
         away = [math.dist(q[1:], ball) > START_MOVE * r_px for q in keep]
         home = away.index(False) if False in away else 0
-        first = next((i for i in range(home + 1, len(keep)) if all(away[i:i + 3])), None)
+        first = next((j for j in range(home + 1, len(keep)) if all(away[j:j + 3])), None)
         if first is None:
             return None
-        return keep[max(first - 1, 0):], missed > 30
+        cue_samples = keep[max(first - 1, 0):]
+        # Ensure the cue track is explicitly represented even if the model's class label varied.
+        if not any(t["is_cue_ball"] for t in ball_tracks):
+            ball_tracks.append({"ball_id": 0, "class": "cue ball", "is_cue_ball": True,
+                                "samples": cue_samples, "moving": True, "detections": len(cue_samples)})
+        return cue_samples, cue_missed > 30, ball_tracks
 
-    def _find_one(self, rgb, r_px, prev, use_ai):
+    def _find_one(self, rgb, r_px, prev, use_ai, dets=None):
         if use_ai:
-            for size in (1280, 960):  # trained at 1280; try 960 if that misses
-                dets = vision.detect_objects(rgb, conf=0.1, imgsz=size)
-                # the model sometimes calls the cue ball "stripe", so also take any ball that is all white
-                found = [d for d in dets if d.name == "cue ball"] or [
-                    d for d in dets
-                    if d.name in ("stripe", "solid", "ghost_ball") and white_share(rgb, (d.cx, d.cy), r_px) > 0.75]
-                if found:
-                    self._model_hits += 1
-                    d = max(found, key=lambda d: d.conf - 0.0002 * math.dist((d.cx, d.cy), prev))
-                    return find_white_ball(rgb, r_px, (d.cx, d.cy), r_px) or (d.cx, d.cy)
-            # still missed: only a white ball right next to the last place, never one far away
+            dets = vision.detect_objects(rgb, conf=0.1, imgsz=1280) if dets is None else dets
+            found = [d for d in dets if d.name == "cue ball"] or [
+                d for d in dets
+                if d.name in ("stripe", "solid", "ghost_ball", "stripe ball", "solid ball")
+                and white_share(rgb, (d.cx, d.cy), r_px) > 0.75]
+            if found:
+                self._model_hits += 1
+                d = max(found, key=lambda d: d.conf - 0.0002 * math.dist((d.cx, d.cy), prev))
+                return find_white_ball(rgb, r_px, (d.cx, d.cy), r_px) or (d.cx, d.cy)
             return find_white_ball(rgb, r_px, prev, 3 * r_px)
         return find_white_ball(rgb, r_px, prev, 6 * r_px) or find_white_ball(rgb, r_px)
 
@@ -574,7 +684,7 @@ class ShotRecorder(QtCore.QObject):
         if data is None:
             self._finish(error)
             return
-        samples, rect, radius, lost = data
+        samples, rect, radius, lost, ball_tracks = data
         raw = self._power_used()
         try:
             rec = build_record(samples, rect, radius, {
@@ -588,6 +698,17 @@ class ShotRecorder(QtCore.QObject):
                 "ball_radius_px": round(radius, 2),
                 "time": datetime.now().isoformat(timespec="seconds"),
             })
+            # Add an independently measured path for every detected ball.
+            rec["balls"] = []
+            for track in ball_tracks:
+                ball_rec = build_record(track["samples"], rect, radius, {
+                    "ball_id": track["ball_id"], "class": track["class"],
+                    "is_cue_ball": track["is_cue_ball"], "moving": track["moving"],
+                    "detections": track["detections"],
+                })
+                rec["balls"].append(ball_rec)
+            rec["ball_count"] = len(rec["balls"])
+            rec["moving_ball_count"] = sum(1 for b in rec["balls"] if b["moving"])
             save_record(rec)
         except Exception as ex:  # noqa: BLE001
             log.exception("Could not save the shot")
@@ -595,8 +716,9 @@ class ShotRecorder(QtCore.QObject):
             return
         self.total = count_records()
         hits = rec["bounces"]
-        text = f"saved: power {rec['power'] if raw is not None else '?'}%, speed {rec['start_speed']}, " \
-               f"{len(hits)} hit(s), {rec['fps']} fps"
+        text = f"saved: {rec['ball_count']} balls ({rec['moving_ball_count']} moved), " \
+               f"power {rec['power'] if raw is not None else '?'}%, speed {rec['start_speed']}, " \
+               f"{len(hits)} cue-rail hit(s), {rec['fps']} fps"
         if hits:
             h = hits[0]
             text += f" | 1st {h['rail']}: in {h['angle_in']}° out {h['angle_out']}°, " \

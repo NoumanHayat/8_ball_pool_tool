@@ -25,6 +25,7 @@ from pathlib import Path
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import __version__, config, geometry, power, shot_power, table_finder, table_shape, vision
+from .all_predict import AllPredict
 from .continuous import ContinuousRecorder
 from .shot_recorder import ShotRecorder
 from .themes import THEMES, next_theme
@@ -117,8 +118,10 @@ DEFAULT_FLAGS = {
     "hide_circles": False,
     "power_box": False,
     "recorder": False,
+    "all_balls": False,
 }
 FLAG_LABELS = [
+    ("all_balls", "Auto prediction (A)"),
     ("lines", "Pocket lines"),
     ("single", "Single aim line"),
     ("bank", "Bank shot"),
@@ -144,6 +147,7 @@ SHORTCUTS = [
     ("O / P", "Auto-target: C on the ball the game line hits, 8 along the direction that ball will travel"),
     ("U", "Re-aim: keep C, point 8 along the game's new ball-path line"),
     ("E", "React shot: C on cue ball, A sets angle, T on target ball"),
+    ("A", "Auto prediction on / off"),
     ("Y", "Hide / show all circles"),
     ("Z", "Power box on / off"),
     ("F", "Auto-fit the table and the power box"),
@@ -393,6 +397,7 @@ class Overlay(QtWidgets.QWidget):
 
         self.recorder = ShotRecorder(self)
         self.continuous = ContinuousRecorder(self)
+        self.allpred = AllPredict(self)
         self.load_config()
         self.recorder.set_enabled(self.flags["recorder"])
         self._build_panel()
@@ -498,6 +503,8 @@ class Overlay(QtWidgets.QWidget):
         if name == "react_shot" and value:
             # let the overlay repaint first, then lock C onto the white ball
             QtCore.QTimer.singleShot(60, self.lock_cue_ball)
+        if name == "all_balls" and value:  # read the balls as soon as it is switched on
+            QtCore.QTimer.singleShot(150, self.allpred.capture)
         if notify:
             label = dict(FLAG_LABELS)[name]
             self.toast(f"{label}: {'ON' if value else 'OFF'}")
@@ -1618,6 +1625,8 @@ class Overlay(QtWidgets.QWidget):
         if self.flags["ghost"] and not react:
             info = self._paint_ghost(painter, segments, end)
 
+        self.allpred.paint(painter)  # does nothing while Auto prediction is off
+
         # Handles
         painter.setBrush(QtCore.Qt.NoBrush)
         painter.setPen(QtGui.QPen(QtCore.Qt.white, 2))
@@ -1799,6 +1808,7 @@ class Overlay(QtWidgets.QWidget):
             return
         simple = {
             QtCore.Qt.Key_O: self.auto_target_ball,
+            QtCore.Qt.Key_A: lambda: self.set_flag("all_balls", not self.flags["all_balls"], notify=True),
             QtCore.Qt.Key_Z: lambda: self.set_flag("power_box", not self.flags["power_box"], notify=True),
             QtCore.Qt.Key_F: self.auto_fit,
             QtCore.Qt.Key_F2: self._toggle_panel,
@@ -1843,6 +1853,9 @@ class Overlay(QtWidgets.QWidget):
             return
         if k in simple and not ctrl:
             simple[k]()
+            if (self.flags["all_balls"] and not e.isAutoRepeat()
+                    and k in (QtCore.Qt.Key_P, QtCore.Qt.Key_O, QtCore.Qt.Key_U)):
+                self.allpred.capture()
             return
         if k == QtCore.Qt.Key_Escape:
             self._pending_rail = None
@@ -2124,6 +2137,8 @@ class Overlay(QtWidgets.QWidget):
         self._auto_timer.stop()  # never let slow reads pile up
         try:
             self.adjust_aim_line()
+            if self.flags["all_balls"]:
+                self.allpred.capture()
         finally:
             if self._auto_aim:
                 self._auto_timer.start()

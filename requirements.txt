@@ -7,3 +7,5 @@ PYTHONPATH=src python3 -m pool_aim.calibrate_box2d
 	Training path	Training stop	Validation path	Validation stop
 Before	0.554	1.357	0.565	1.847
 After	0.554	1.357	0.565	1.847
+
+python3 -m py_compile src/pool_aim/{app,trajectory_box2d,multi_predict,scan,shot_logger}.py && POOL_AIM_DEBUG=1 python3 dev.py -m pool_aim

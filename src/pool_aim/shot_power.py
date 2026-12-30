@@ -154,12 +154,14 @@ def simulate(start, direction, v0, width, height, start_roll=START_ROLL, max_hit
         x += (v[0] + new_v[0]) / 2 * dt
         y += (v[1] + new_v[1]) / 2 * dt
         v, q = new_v, new_q
-        normal = table_shape.rail_hit(x, y, v[0], v[1], walls, BALL_RADIUS)
+        # away from every rail there is nothing to touch: skip the checks (much faster)
+        near = not (RAIL_L + 0.05 < x < width + RAIL_R - 0.05 and RAIL_T + 0.05 < y < height + RAIL_B - 0.05)
+        normal = table_shape.rail_hit(x, y, v[0], v[1], walls, BALL_RADIUS) if near else None
         if normal is not None:
             v, q, side = bounce_off(v, q, side, *normal)
             hits += 1
         path.append((x, y, math.hypot(*v), normal is not None))
-        pocket = table_shape.pocket_at((x, y), cushion)
+        pocket = table_shape.pocket_at((x, y), cushion) if near else None
         if pocket is not None:
             if potted is not None:
                 potted.append(pocket)
