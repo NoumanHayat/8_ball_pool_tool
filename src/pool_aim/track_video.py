@@ -23,7 +23,7 @@ from . import ball_tracker as bt
 from . import power, table_finder, table_shape, vision
 from .record_video import power_used
 
-CODE_VERSION = "1.5"  # raise this with every change and describe the change in CHANGES.md
+CODE_VERSION = "1.6"  # raise this with every change and describe the change in CHANGES.md
 OUT = Path(__file__).resolve().parent / "tracking"
 STILL_END = 1.0  # seconds without movement that end a shot
 

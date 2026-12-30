@@ -1,4 +1,5 @@
-"""Auto prediction (key A). Off: nothing here runs and the overlay works like the old system.
+"""Auto prediction (key A) and cue-ball-only prediction (key D). Both off: nothing here runs.
+D shows just the white ball, whether A is on or off.
 
 full    bank, double bank and React all off: the paths of every ball the shot moves
 assist  one of those on: their own lines are left alone, and ONLY the white ball's path after it
@@ -23,7 +24,7 @@ class AllPredict:
 
     def mode(self):
         flags = self.app.flags
-        if not flags["all_balls"]:
+        if not (flags["all_balls"] or flags["cue_only"]):
             return "off"
         return "assist" if flags["react_shot"] or flags["bank"] or flags["double_bank"] else "full"
 
@@ -174,8 +175,14 @@ class AllPredict:
     def _line(self, painter, path, color):
         a = self.app
         painter.setBrush(QtCore.Qt.NoBrush)
-        painter.setPen(QtGui.QPen(color, 2))
         pts = [QtCore.QPointF(*q) for q in path]
+        band = QtGui.QColor(color)
+        band.setAlpha(80)  # see-through, so the balls under it stay visible
+        painter.setPen(QtGui.QPen(band, 2 * a.ball_radius, QtCore.Qt.SolidLine,
+                                  QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))  # one ball wide
+        if a.flags["three_line"]:  # the wide colour only with key T
+            painter.drawPolyline(QtGui.QPolygonF(pts))
+        painter.setPen(QtGui.QPen(color, 2))  # where the centre of the ball travels
         painter.drawPolyline(QtGui.QPolygonF(pts))
         a._circle(painter, pts[-1], a.ball_radius, a.ball_radius)
 
@@ -185,13 +192,16 @@ class AllPredict:
             # with Box2D and a power reading, React already draws the white ball after the hit
             a = self.app
             from .app import trajectory_box2d
-            if a.flags["react_shot"] and trajectory_box2d is not None and a._travel_px() is not None:
+            if (a.flags["react_shot"] and not a.flags["cue_only"] and trajectory_box2d is not None
+                    and a._travel_px() is not None):
                 return
             path = self.white_after_hit()
             if len(path) > 1:
                 self._line(painter, path, QtGui.QColor(*AFTER_COLOR))
         elif mode == "full":
             for p in self.simulate():
+                if self.app.flags["cue_only"] and p["name"] != "cue ball":
+                    continue  # the other balls are still simulated, just not drawn
                 if any(math.dist(p["path"][0], q) > 2 for q in p["path"]):
                     white = p["name"] == "cue ball"
                     self._line(painter, p["path"], QtGui.QColor(255, 255, 255) if white else QtGui.QColor(0, 220, 255))

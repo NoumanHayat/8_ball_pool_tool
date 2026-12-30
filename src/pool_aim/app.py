@@ -26,6 +26,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import __version__, config, geometry, power, shot_power, table_finder, table_shape, vision
 from .all_predict import AllPredict
+from .ball_physics import BALL_E
 from .continuous import ContinuousRecorder
 from .shot_recorder import ShotRecorder
 from .themes import THEMES, next_theme
@@ -86,8 +87,8 @@ SIZING = {
     # Bigger values draw a larger circle that is slid back along the cue line so it still just
     # touches the T ball. Only the drawing changes: the shot maths always uses the real contact point.
     "impact_circle_scale": 1.0,
-    # True = a thin cut passes less distance to the target ball (times cos^2 of the cut angle)
-    "cut_power_loss": False,
+    # True = the thinner the cut, the less speed the target ball gets (speed x cos of the cut angle)
+    "cut_power_loss": True,
     # Screenshot (key S / F9): folder the pictures are saved in.
     "screenshot_dir": str(Path.home() / "Desktop" / "HelloWorld" / "8pool" / "tool" / "Ai" / "TrainingData"),
     # Global screenshot hotkey (works even when the game has focus). Needs `pip install pynput`.
@@ -119,9 +120,11 @@ DEFAULT_FLAGS = {
     "power_box": False,
     "recorder": False,
     "all_balls": False,
+    "cue_only": False,
 }
 FLAG_LABELS = [
     ("all_balls", "Auto prediction (A)"),
+    ("cue_only", "Cue ball prediction only (D)"),
     ("lines", "Pocket lines"),
     ("single", "Single aim line"),
     ("bank", "Bank shot"),
@@ -148,6 +151,7 @@ SHORTCUTS = [
     ("U", "Re-aim: keep C, point 8 along the game's new ball-path line"),
     ("E", "React shot: C on cue ball, A sets angle, T on target ball"),
     ("A", "Auto prediction on / off"),
+    ("D", "Cue ball prediction only, on / off (works with A off)"),
     ("Y", "Hide / show all circles"),
     ("Z", "Power box on / off"),
     ("F", "Auto-fit the table and the power box"),
@@ -503,7 +507,7 @@ class Overlay(QtWidgets.QWidget):
         if name == "react_shot" and value:
             # let the overlay repaint first, then lock C onto the white ball
             QtCore.QTimer.singleShot(60, self.lock_cue_ball)
-        if name == "all_balls" and value:  # read the balls as soon as it is switched on
+        if name in ("all_balls", "cue_only") and value:  # read the balls as soon as it is switched on
             QtCore.QTimer.singleShot(150, self.allpred.capture)
         if notify:
             label = dict(FLAG_LABELS)[name]
@@ -857,6 +861,8 @@ class Overlay(QtWidgets.QWidget):
 
     def _paint_edges(self, painter, a, b):
         """Thin lines one ball radius (0.5 unit) left and right of a path: the space the ball really takes."""
+        if not self._red_on():  # side lines belong to the ball-width option (key T)
+            return
         ux, uy = geometry.unit(_xy(a), _xy(b))
         side = QtCore.QPointF(-uy * self.ball_radius, ux * self.ball_radius)
         painter.setPen(QtGui.QPen(self._rgba(150), 1.0))
@@ -1100,7 +1106,7 @@ class Overlay(QtWidgets.QWidget):
             travelled += seg
         cl, _, cr, _ = self._cushion_rect()
         left = v_hit * v_hit * (cr - cl) / shot_power.RULER
-        return left * cos * cos if SIZING["cut_power_loss"] else left
+        return left * (cos * (1 + BALL_E) / 2) ** 2 if SIZING["cut_power_loss"] else left  # distance ~ speed^2
 
     # ---------------- React shot -----------------
     @staticmethod
@@ -1171,7 +1177,7 @@ class Overlay(QtWidgets.QWidget):
             if SIZING["cut_power_loss"]:
                 a, b = cue_segs[-1]
                 c = geometry.unit(a, b)
-                v_hit *= max(0.0, c[0] * u[0] + c[1] * u[1])
+                v_hit *= max(0.0, c[0] * u[0] + c[1] * u[1]) * (1 + BALL_E) / 2
             cl, _, cr, _ = self._cushion_rect()
             out, _, self._react_target_bounces, self._react_stop, pk = self._predict(
                 self.p3, u, v_hit * v_hit * (cr - cl) / shot_power.RULER
@@ -1275,8 +1281,9 @@ class Overlay(QtWidgets.QWidget):
         black = QtGui.QColor(*SIZING["react_target_color"])
         painter.setBrush(QtCore.Qt.NoBrush)
         for s, e2 in tgt_segs:
-            painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 90), thick + 4, cap=QtCore.Qt.RoundCap))
-            painter.drawLine(s, e2)
+            if self._red_on():  # light outline on both sides, only with key T
+                painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 90), thick + 4, cap=QtCore.Qt.RoundCap))
+                painter.drawLine(s, e2)
             painter.setPen(QtGui.QPen(black, thick + 1, cap=QtCore.Qt.RoundCap))
             painter.drawLine(s, e2)
         if pocket is not None:
@@ -1625,7 +1632,7 @@ class Overlay(QtWidgets.QWidget):
         if self.flags["ghost"] and not react:
             info = self._paint_ghost(painter, segments, end)
 
-        self.allpred.paint(painter)  # does nothing while Auto prediction is off
+        self.allpred.paint(painter)  # does nothing while A and D are both off
 
         # Handles
         painter.setBrush(QtCore.Qt.NoBrush)
@@ -1809,6 +1816,7 @@ class Overlay(QtWidgets.QWidget):
         simple = {
             QtCore.Qt.Key_O: self.auto_target_ball,
             QtCore.Qt.Key_A: lambda: self.set_flag("all_balls", not self.flags["all_balls"], notify=True),
+            QtCore.Qt.Key_D: lambda: self.set_flag("cue_only", not self.flags["cue_only"], notify=True),
             QtCore.Qt.Key_Z: lambda: self.set_flag("power_box", not self.flags["power_box"], notify=True),
             QtCore.Qt.Key_F: self.auto_fit,
             QtCore.Qt.Key_F2: self._toggle_panel,
@@ -1853,7 +1861,7 @@ class Overlay(QtWidgets.QWidget):
             return
         if k in simple and not ctrl:
             simple[k]()
-            if (self.flags["all_balls"] and not e.isAutoRepeat()
+            if (self.allpred.mode() != "off" and not e.isAutoRepeat()
                     and k in (QtCore.Qt.Key_P, QtCore.Qt.Key_O, QtCore.Qt.Key_U)):
                 self.allpred.capture()
             return
@@ -2137,7 +2145,7 @@ class Overlay(QtWidgets.QWidget):
         self._auto_timer.stop()  # never let slow reads pile up
         try:
             self.adjust_aim_line()
-            if self.flags["all_balls"]:
+            if self.allpred.mode() != "off":
                 self.allpred.capture()
         finally:
             if self._auto_aim:
