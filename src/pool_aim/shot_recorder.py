@@ -25,6 +25,7 @@ import numpy as np
 from PyQt5 import QtCore, QtGui
 
 from . import power, table_shape, vision
+from .spin import SpinWatch, read_spin
 
 log = logging.getLogger("pool_aim")
 
@@ -282,6 +283,7 @@ class ShotRecorder(QtCore.QObject):
         self._bar_back = threading.Event()
         self._bar_since = (True, 0.0)  # (visible, since when)
         self._pressed = 0.0
+        self._spin = SpinWatch()
         self.toggle.connect(self.press_r)
         self._moving.connect(self._on_moving)
         self._progress.connect(self._on_progress)
@@ -364,6 +366,10 @@ class ShotRecorder(QtCore.QObject):
             return
         if self._warm is not None:
             self._warm.join()  # still loading: wait, never use the model from two places at once
+        if read_spin(first) is not None:
+            self._finish("close the spin window, press R, then set the spin")
+            return
+        self._spin = SpinWatch()
         ball = self._lock_ball(first, radius * scale)
         if not vision.model_loaded():
             self._finish("best.pt could not be loaded (check ultralytics / torch)")
@@ -432,6 +438,12 @@ class ShotRecorder(QtCore.QObject):
                     t0 = time.perf_counter()
                     rgb, scale = self._grab(sct, region, width)
                     now = (t0 + time.perf_counter()) / 2
+                    if not started and self._spin.feed(rgb, now):  # choosing spin is not a shot
+                        shots.clear()
+                        gone = 0
+                        self._bar_gone.clear()
+                        time.sleep(1 / CAPTURE_FPS)
+                        continue
                     shots.append((now, cv2.imencode(".jpg", rgb[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 92])[1]))
                     if not started:
                         while now - shots[0][0] > PRE_SHOT:
@@ -649,6 +661,10 @@ class ShotRecorder(QtCore.QObject):
         return find_white_ball(rgb, r_px, prev, 6 * r_px) or find_white_ball(rgb, r_px)
 
     def _watch_power(self):
+        if time.perf_counter() < self._spin.until:  # spin window: ignore the bar
+            self._bar_since = (True, time.monotonic())
+            self._bar_gone.clear()
+            return
         p = self.o.power.meter.percent if self.o.flags["power_box"] else None
         if self.state == "armed":
             self._powers = [*self._powers[-200:], p]
@@ -690,6 +706,7 @@ class ShotRecorder(QtCore.QObject):
             rec = build_record(samples, rect, radius, {
                 "power": None if raw is None else round(power.shown(raw), 2),
                 "power_raw": raw,
+                "spin": self._spin.take(),
                 "pictures": self._done_count[1],
                 "bar_used": self._bar_used,
                 "found_by_model": self._model_hits,  # 0 = best.pt did not help, colour search only

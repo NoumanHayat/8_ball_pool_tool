@@ -15,6 +15,7 @@ import numpy as np
 from PyQt5 import QtCore, QtGui
 
 from . import power, shot_recorder, vision
+from .spin import SpinWatch
 
 log = logging.getLogger("pool_aim")
 
@@ -109,7 +110,7 @@ class ContinuousRecorder(QtCore.QObject):
 
             from .record_video import Splitter
 
-            splitter = Splitter()
+            splitter, watch = Splitter(), SpinWatch()
             with mss.mss() as sct:
                 while not stop.is_set():
                     t0 = time.perf_counter()
@@ -118,11 +119,15 @@ class ContinuousRecorder(QtCore.QObject):
                     bgr = np.ascontiguousarray(rgb[:, :, ::-1])
                     if (bgr.shape[1], bgr.shape[0]) != size:  # Retina: back to overlay pixels
                         bgr = cv2.resize(bgr, size, interpolation=cv2.INTER_AREA)
+                    if splitter.shot is None and watch.feed(bgr[:, :, ::-1], t0):
+                        splitter.pause()
+                        time.sleep(1 / shot_recorder.CAPTURE_FPS)
+                        continue
                     item = (t0, cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])[1])
                     tip = power.find_tip(np.ascontiguousarray(strip))
                     done = splitter.feed(t0, item, None if tip is None else power.to_percent(tip, marks))
                     if done is not None:
-                        self._jobs.put((done[0], rect, r, done[1]))
+                        self._jobs.put((done[0], rect, r, done[1], watch.take()))
                         self._message.emit("Shot captured")
                     time.sleep(max(0.0, 1 / shot_recorder.CAPTURE_FPS - (time.perf_counter() - t0)))
         except Exception as ex:  # noqa: BLE001
@@ -142,10 +147,10 @@ class ContinuousRecorder(QtCore.QObject):
         from .record_video import analyse
 
         while True:
-            frames, rect, r, raw = self._jobs.get()
+            frames, rect, r, raw, spin = self._jobs.get()
             self.working = True
             try:
-                text = analyse(frames, rect, r, raw, shot_recorder.FOLDER, "live", self._find)
+                text = analyse(frames, rect, r, raw, shot_recorder.FOLDER, "live", self._find, spin)
                 if text.startswith("saved"):
                     self.saved += 1
             except Exception as ex:  # noqa: BLE001

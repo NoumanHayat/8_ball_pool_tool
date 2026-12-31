@@ -29,6 +29,7 @@ from .all_predict import AllPredict
 from .ball_physics import BALL_E
 from .continuous import ContinuousRecorder
 from .shot_recorder import ShotRecorder
+from .spin_guide import SpinGuide
 from .themes import THEMES, next_theme
 
 try:  # Box2D is optional: without it the overlay keeps using shot_power
@@ -428,6 +429,8 @@ class Overlay(QtWidgets.QWidget):
         screen = QtWidgets.QApplication.primaryScreen().availableGeometry()
         self.pass_button.move(screen.right() - 170, screen.top() + 10)
 
+        self.spin_guide = SpinGuide(self)  # green circle and axes on the spin window
+
         self._setup_global_hotkey()
 
     # ---------------- Global screenshot hotkey -----------------
@@ -457,6 +460,7 @@ class Overlay(QtWidgets.QWidget):
         self._auto_timer.stop()
         self._power_timer.stop()
         self.pass_button.close()
+        self.spin_guide.close()
         self.power.close()
         if self._hotkey_handle is not None:
             try:
