@@ -24,7 +24,7 @@ from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-from . import __version__, config, geometry, power, shot_power, table_finder, table_shape, vision
+from . import __version__, config, geometry, power, shot_csv, shot_power, table_finder, table_shape, vision
 from .all_predict import AllPredict
 from .ball_physics import BALL_E
 from .continuous import ContinuousRecorder
@@ -124,7 +124,7 @@ DEFAULT_FLAGS = {
 }
 FLAG_LABELS = [
     ("all_balls", "Auto prediction (A)"),
-    ("cue_only", "Cue ball prediction only (D)"),
+    ("cue_only", "Cue ball prediction only"),
     ("lines", "Pocket lines"),
     ("single", "Single aim line"),
     ("bank", "Bank shot"),
@@ -151,7 +151,7 @@ SHORTCUTS = [
     ("U", "Re-aim: keep C, point 8 along the game's new ball-path line"),
     ("E", "React shot: C on cue ball, A sets angle, T on target ball"),
     ("A", "Auto prediction on / off"),
-    ("D", "Cue ball prediction only, on / off (works with A off)"),
+    ("D", "Screenshot + speed box reading to screenshots.csv"),
     ("Y", "Hide / show all circles"),
     ("Z", "Power box on / off"),
     ("F", "Auto-fit the table and the power box"),
@@ -163,7 +163,6 @@ SHORTCUTS = [
     ("N", "Pocket glow on / off (lights up by itself when the shot goes in)"),
     ("Q", "AI ball finder (best.pt) on / off"),
     ("S", "Save a screenshot of the table (overlay hidden)"),
-    ("F9", "Screenshot from anywhere, even when the game has focus"),
     ("B", "Auto-centre circle on clicked ball"),
     ("C", "Cycle colour theme"),
     ("H", "Start / stop repeating U (4 times a second)"),
@@ -381,6 +380,8 @@ class Overlay(QtWidgets.QWidget):
         self._pending_rail = None  # rail chosen with I/J/K/L, waiting for a pocket number
         self._pending_rail_time = 0.0
         self._toasts: list[tuple[str, float]] = []
+        self._shown_cue, self._shown_target = [], []  # lines on screen, for screenshots.csv
+        self._shot_busy, self._shot_done = False, 0.0  # one D press = one screenshot
         self._hotkey_handle = None
         self.power = power.PowerWindow()  # separate window: can go anywhere
         self.power.findRequested.connect(self.find_power_bar)
@@ -1244,6 +1245,7 @@ class Overlay(QtWidgets.QWidget):
 
     def _paint_react(self, painter, thick):
         cue_segs, impact, tgt_segs, pocket = self._react_geometry()
+        self._shown_target = list(tgt_segs)
         if self._travel_px() is not None:
             self._paint_stop(painter, self._react_stop)
         if self._red_on():
@@ -1576,6 +1578,7 @@ class Overlay(QtWidgets.QWidget):
 
         # Bank / double bank (replaced by React shot when that mode is on)
         segments = []
+        self._shown_target = []
         dx, dy = self.p2.x() - self.p1.x(), self.p2.y() - self.p1.y()
         pocketed = False
         if react:
@@ -1623,6 +1626,10 @@ class Overlay(QtWidgets.QWidget):
                     painter.setBrush(self._rgba(200))
                     painter.setPen(QtCore.Qt.NoPen)
                     self._circle(painter, e2, 2.5, 2.5)
+
+        self._shown_cue = list(segments)
+        if not segments and self.flags["single"] and not react:
+            self._shown_cue = [(self.p1, self.p2)]
 
         for pk in glows:
             self._paint_pocket_glow(painter, pk)
@@ -1816,7 +1823,7 @@ class Overlay(QtWidgets.QWidget):
         simple = {
             QtCore.Qt.Key_O: self.auto_target_ball,
             QtCore.Qt.Key_A: lambda: self.set_flag("all_balls", not self.flags["all_balls"], notify=True),
-            QtCore.Qt.Key_D: lambda: self.set_flag("cue_only", not self.flags["cue_only"], notify=True),
+            QtCore.Qt.Key_D: self.save_screenshot,  # also the global hotkey; doubles are ignored
             QtCore.Qt.Key_Z: lambda: self.set_flag("power_box", not self.flags["power_box"], notify=True),
             QtCore.Qt.Key_F: self.auto_fit,
             QtCore.Qt.Key_F2: self._toggle_panel,
@@ -2035,19 +2042,83 @@ class Overlay(QtWidgets.QWidget):
         r = self.table_rect
         return vision.qimage_to_rgb(pix.toImage()), dpr, (r.left(), r.top())
 
+    def _screenshot_state(self):
+        """Power box, circles and predicted lines, read BEFORE the picture is taken."""
+        def points(segs):
+            return [_xy(segs[0][0])] + [_xy(q) for _, q in segs] if segs else []
+
+        self._sample_power()  # fresh reading now, not the one from up to 0.1 s ago
+        meter = self.power.meter
+        on = bool(self.flags["power_box"])
+        box = {"on": on, "now": meter.percent if on and self.power.isVisible() else None,
+               "last_pull": meter.last_pull if on else None, "held": self._hold.value if on else None}
+        circles = {"C": _xy(self.p1), "A": _xy(self.p2), "T": _xy(self.p3), "W": _xy(self.white)}
+        paths = {"cue": points(self._shown_cue), "target": points(self._shown_target), "all": {}}
+        try:
+            mode = self.allpred.mode()
+            if mode == "full":
+                for i, ball in enumerate(self.allpred.simulate()):
+                    if not self.flags["cue_only"] or ball["name"] == "cue ball":
+                        paths["all"][f"{i} {ball['name']}"] = ball["path"]
+            elif mode == "assist":
+                after = self.allpred.white_after_hit()
+                if after:
+                    paths["all"]["cue ball after hit"] = after
+        except Exception as ex:  # a missing path must never stop the screenshot
+            log.warning("Predicted paths not logged: %s", ex)
+        return box, circles, paths, dict(self.flags)
+
+    def _log_screenshot(self, pix, path, when, state):
+        """Add one row to screenshots.csv next to the picture. Returns True if it was written."""
+        box, circles, paths, flags = state
+        try:
+            balls = None
+            if vision.available() and self._use_ai():
+                dets = vision.detect_objects(vision.qimage_to_rgb(pix.toImage()), conf=0.35)
+                if dets is not None:
+                    balls = [(d.name, d.cx, d.cy, d.conf) for d in dets if d.name in vision.BALL_CLASSES]
+        except Exception as ex:
+            log.warning("Balls not logged: %s", ex)
+            balls = None
+        try:
+            table = self.table_rect
+            geo = {"table_left": table.left(), "table_top": table.top(), "cushion": self._cushion_rect(),
+                   "ball_radius": self.ball_radius, "scale": pix.width() / int(table.width()),
+                   "image": (pix.width(), pix.height())}
+            shot_csv.append(path.parent, shot_csv.build_row(path, when, box, geo, circles, balls, paths, flags))
+            return True
+        except Exception as ex:
+            log.error("CSV row not written: %s", ex)
+            return False
+
     def save_screenshot(self):
-        """Key S / global hotkey F9: save a picture of everything inside the border, with the overlay hidden."""
+        """One picture per key press: D can arrive from both the global hotkey and the window."""
+        if self._shot_busy or time.monotonic() - self._shot_done < 0.5:
+            return
+        self._shot_busy = True
+        try:
+            self._save_screenshot()
+        finally:
+            self._shot_busy, self._shot_done = False, time.monotonic()
+
+    def _save_screenshot(self):
+        """Keys D / S: save a picture of everything inside the border, with the overlay
+        hidden, and add its details to screenshots.csv in the same folder."""
+        state = self._screenshot_state()
+        when = datetime.now()
         pix = self._grab_table_pixmap()
         if pix is None:
             self.toast("Could not read the screen")
             return
-        if _pix_is_blank(pix):
+        blank = _pix_is_blank(pix)
+        if blank:
             self.toast("Screenshot is black: set the game to windowed/borderless")
             log.warning("Captured image is black. The game is probably in exclusive fullscreen.")
         folder = Path(SIZING["screenshot_dir"])
         try:
             folder.mkdir(parents=True, exist_ok=True)
-            path = folder / f"table_{datetime.now():%Y%m%d_%H%M%S}.png"
+            # milliseconds: two pictures in the same second must not overwrite each other
+            path = folder / f"table_{when:%Y%m%d_%H%M%S}_{when.microsecond // 1000:03d}.png"
             if not pix.save(str(path), "PNG"):
                 raise OSError("could not write the PNG file")
         except OSError as ex:
@@ -2056,7 +2127,14 @@ class Overlay(QtWidgets.QWidget):
             return
         QtWidgets.QApplication.clipboard().setPixmap(pix)  # also ready to paste anywhere
         log.info("Screenshot saved to %s", path)
-        self.toast("Screenshot saved + copied")
+        if blank:
+            return  # a black picture is no use as data
+        logged = self._log_screenshot(pix, path, when, state)
+        now = state[0]["now"]
+        speed = "no speed reading" if now is None else f"speed {power.shown(now):.2f}%"
+        if not state[0]["on"]:
+            speed = "power box off: press Z"
+        self.toast(f"Screenshot saved, {speed}" if logged else "Screenshot saved, CSV NOT written")
 
     def auto_target_ball(self):
         """Keys O / P: centre C on the cue ball and 8 on the first ball along the aim line."""
