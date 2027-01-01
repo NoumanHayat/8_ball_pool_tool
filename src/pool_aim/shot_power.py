@@ -27,39 +27,45 @@ RULER = 32.0
 ROLL_DECEL = 1.39  # units / s^2, measured from your screen recordings
 SPEED_TO_UNITS_PER_S = math.sqrt(2 * ROLL_DECEL)
 
-E0 = 1.15919
-E1 = 0.01334
-E2 = 0.15848
-GRIP = 0.06769
-GRIP1 = 0.24
-SPIN_N = 1.02900
-SPIN_T = 1.00806
-START_ROLL = 0.05719
-SLIDE = 15.23903
-SIDE = 0.46273
-SIDE_KEEP = 0.99991
-ROLL_FROM_N = -0.52759
-ROLL_FROM_T = -0.01414
-KICK_N = 0.16227
-KICK_T = -0.05980
-KICK1 = 0.02857
+E0 = 1.16838
+E1 = 0.0128
+E2 = 0.15074
+GRIP = 0.03544
+GRIP1 = 0.21701
+SPIN_N = 1.08479
+SPIN_T = 0.89103
+START_ROLL = 0.01266
+SLIDE = 19.40234
+SIDE = 0.97166
+SIDE_KEEP = 0.98976
+ROLL_FROM_N = -0.59196
+ROLL_FROM_T = 0.06989
+KICK_N = 0.16422
+KICK_T = -0.09611
+KICK1 = -0.09897
 RAIL_L = 0.0
 RAIL_R = 0.0
 RAIL_T = 0.0
 RAIL_B = 0.0
+# Spin at the strike, fitted 1 Jan 2027 on one aim direction. Spin is (x, y): right and top positive, -1 to 1.
+ROLL_Y = 0.94621
+ROLL_Y2 = -0.34217
+SIDE_X = -0.64870
+SIDE_X2 = -0.05595
+SPEED_LOSS = -0.03325
 BOUNCE = 0.738
 BALL_RADIUS = 0.5  # table units: the ball is 1 unit across
 
 # (power %, speed v). Above 100 = cue pulled past the 100 mark.
 # Refitted 26 Dec 2026 to 111 recorded training shots. No shots below 10 %: those rows are scaled, not measured.
 SPEEDS = [
-    (0, 0.0000), (5, 1.9237), (7, 2.1589), (10, 3.5207), (12.5, 4.1302),
-    (15, 5.1539), (18, 6.1896), (22, 7.6087), (26, 9.1391), (30, 10.5637),
-    (35, 12.4057), (40, 14.5397), (45, 16.8029), (50, 19.3086), (55, 21.4405),
-    (60, 23.4008), (65, 25.4560), (70, 27.8430), (75, 30.0006), (80, 32.3244),
-    (84, 34.9348), (87, 37.1400), (90, 39.9131), (92, 43.0199), (94, 46.2558),
-    (96, 48.2829), (97, 51.6807), (98, 52.3779), (99, 54.7995), (100, 57.7756),
-    (101.3, 63.2606),
+    (0, 0.0000), (5, 1.9406), (7, 2.1779), (10, 3.5517), (12.5, 4.1973),
+    (15, 5.2761), (18, 6.3922), (22, 7.9496), (26, 9.6595), (30, 11.2943),
+    (35, 13.4542), (40, 15.6727), (45, 18.0018), (50, 20.5596), (55, 22.6896),
+    (60, 24.6116), (65, 27.1191), (70, 30.0427), (75, 32.7838), (80, 35.7708),
+    (84, 39.0487), (87, 40.9523), (90, 42.9487), (92, 45.5369), (94, 48.1571),
+    (96, 49.4343), (97, 52.4699), (98, 52.7304), (99, 54.7023), (100, 57.1839),
+    (101.3, 61.9197),
 ]
 _P = [p for p, _ in SPEEDS]
 _V = [v for _, v in SPEEDS]
@@ -127,7 +133,14 @@ def table_for(width, height):
     return cushion, table_shape.walls(cushion)
 
 
-def simulate(start, direction, v0, width, height, start_roll=START_ROLL, max_hits=30, potted=None):
+def strike(v0, start_roll, spin):
+    """(speed, roll, side spin) right after the cue hits with spin (x, y)."""
+    sx, sy = spin
+    v0 *= 1.0 - SPEED_LOSS * (sx * sx + sy * sy)
+    return v0, start_roll + ROLL_Y * sy + ROLL_Y2 * sy * sy, (SIDE_X * sx + SIDE_X2 * sx * abs(sx)) * v0
+
+
+def simulate(start, direction, v0, width, height, start_roll=START_ROLL, max_hits=30, potted=None, spin=(0.0, 0.0)):
     """Path inside a box of ``width`` x ``height`` table units, origin at its top-left corner.
 
     The box is where the ball centre meets the straight rails; at the pockets the mouths are open
@@ -139,9 +152,10 @@ def simulate(start, direction, v0, width, height, start_roll=START_ROLL, max_hit
     n = math.hypot(dx, dy)
     if n < 1e-9 or v0 <= 0:
         return [(x, y, 0.0, False)]
+    v0, start_roll, side0 = strike(v0, start_roll, spin)
     v = (dx / n * v0, dy / n * v0)
     q = (start_roll * v[0], start_roll * v[1])  # roll
-    side = 0.0  # side spin
+    side = side0  # side spin
     cushion, walls = table_for(width, height)
     path = [(x, y, v0, False)]
     hits = 0
@@ -188,7 +202,7 @@ def thin(path, tol=0.02):
     return out
 
 
-def predict(start, direction, length_px, rect, unit_px, pockets=(), capture=0.0, start_roll=START_ROLL):
+def predict(start, direction, length_px, rect, unit_px, pockets=(), capture=0.0, start_roll=START_ROLL, spin=(0.0, 0.0)):
     """Path in screen pixels for a ball whose free rolling distance is ``length_px``.
 
     rect     (left, top, right, bottom) where the ball CENTRE bounces
@@ -203,7 +217,7 @@ def predict(start, direction, length_px, rect, unit_px, pockets=(), capture=0.0,
     potted: list[int] = []
     raw = thin(simulate(
         ((start[0] - left) / unit_px, (start[1] - top) / unit_px),
-        direction, v0, (right - left) / unit_px, (bottom - top) / unit_px, start_roll, potted=potted,
+        direction, v0, (right - left) / unit_px, (bottom - top) / unit_px, start_roll, potted=potted, spin=spin,
     ))
     pts = [(left + x * unit_px, top + y * unit_px) for x, y, _, _ in raw]
     segments, speeds, bounces = [], [], set()

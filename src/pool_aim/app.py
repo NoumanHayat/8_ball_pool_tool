@@ -29,7 +29,7 @@ from .all_predict import AllPredict
 from .ball_physics import BALL_E
 from .continuous import ContinuousRecorder
 from .shot_recorder import ShotRecorder
-from .spin_guide import SpinGuide
+from .spin import SpinWatch
 from .themes import THEMES, next_theme
 
 try:  # Box2D is optional: without it the overlay keeps using shot_power
@@ -415,6 +415,7 @@ class Overlay(QtWidgets.QWidget):
         self.resize(1200, 800)
 
         self._hold = PowerHold()
+        self._spin_watch, self._spin_at, self._spin_tick = SpinWatch(), None, 0
         self._power_timer = QtCore.QTimer(self)
         self._power_timer.setInterval(100)
         self._power_timer.timeout.connect(self._read_power)
@@ -428,8 +429,6 @@ class Overlay(QtWidgets.QWidget):
         self.pass_button.customContextMenuRequested.connect(lambda _: self.toggle_visible())
         screen = QtWidgets.QApplication.primaryScreen().availableGeometry()
         self.pass_button.move(screen.right() - 170, screen.top() + 10)
-
-        self.spin_guide = SpinGuide(self)  # green circle and axes on the spin window
 
         self._setup_global_hotkey()
 
@@ -460,7 +459,6 @@ class Overlay(QtWidgets.QWidget):
         self._auto_timer.stop()
         self._power_timer.stop()
         self.pass_button.close()
-        self.spin_guide.close()
         self.power.close()
         if self._hotkey_handle is not None:
             try:
@@ -916,7 +914,29 @@ class Overlay(QtWidgets.QWidget):
             return None
         return vision.qimage_to_rgb(pix.toImage())
 
+    def _read_spin(self):
+        """Read the game's spin window. The spin is dropped once the cue point moves (next shot)."""
+        self._spin_tick += 1
+        if self._spin_tick % 3 or not self.isVisible() or not vision.available():
+            return
+        watch = self._spin_watch
+        r = self.table_rect
+        area = QtCore.QRect(self.mapToGlobal(QtCore.QPoint(int(r.left()), int(r.top()))),
+                            QtCore.QSize(int(r.width()), int(r.height())))
+        screen = QtGui.QGuiApplication.screenAt(area.center())
+        rgb = None if screen is None else self._grab_screen(screen, area)
+        old = watch.value
+        if rgb is not None and watch.feed(rgb):
+            self._spin_at = QtCore.QPointF(self.p1)
+        elif watch.value and dist(self.p1, self._spin_at) > 2 * self.ball_radius:
+            watch.value = None
+        if watch.value != old:
+            x, y = watch.value or (0.0, 0.0)
+            self.toast(f"Spin x {x:+.2f}, y {y:+.2f}")
+            self.update()
+
     def _read_power(self):
+        self._read_spin()
         self._sample_power()
         meter = self.power.meter
         visible = self.flags["power_box"] and self.power.isVisible()
@@ -1047,7 +1067,7 @@ class Overlay(QtWidgets.QWidget):
         cl, _, cr, _ = self._cushion_rect()  # 32 units = cushion to cushion 
         return shot_power.distance(p) * (cr - cl) / shot_power.RULER
 
-    def _predict(self, start, direction, length):
+    def _predict(self, start, direction, length, cue=True):
         """Curved path for a ball with ``length`` px of free roll. See shot_power.predict."""
         cl, _, cr, _ = self._cushion_rect()
         rect = self._path_rect()
@@ -1055,6 +1075,7 @@ class Overlay(QtWidgets.QWidget):
         segs, speeds, bounces, pocket = engine.predict(
             geometry.clamp_to_rect(_xy(start), rect), direction, length, rect, (cr - cl) / shot_power.RULER,
             geometry.pocket_centers(self._cushion_rect()), self.pocket_radius + 0.5 * self.ball_radius,
+            spin=(self._spin_watch.value if cue else None) or (0.0, 0.0),
         )
         stop = None if pocket is not None or not segs else _pt(segs[-1][1])
         pk = None if pocket is None else self.pocket_centers()[pocket]
@@ -1185,7 +1206,7 @@ class Overlay(QtWidgets.QWidget):
                 v_hit *= max(0.0, c[0] * u[0] + c[1] * u[1]) * (1 + BALL_E) / 2
             cl, _, cr, _ = self._cushion_rect()
             out, _, self._react_target_bounces, self._react_stop, pk = self._predict(
-                self.p3, u, v_hit * v_hit * (cr - cl) / shot_power.RULER
+                self.p3, u, v_hit * v_hit * (cr - cl) / shot_power.RULER, cue=False
             )
             return cue_out, impact, out, pk
 

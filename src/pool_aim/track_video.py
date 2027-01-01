@@ -23,7 +23,7 @@ from . import ball_tracker as bt
 from . import power, table_finder, table_shape, vision
 from .record_video import power_used
 
-CODE_VERSION = "1.6"  # raise this with every change and describe the change in CHANGES.md
+CODE_VERSION = "1.11"  # raise this with every change and describe the change in CHANGES.md
 OUT = Path(__file__).resolve().parent / "tracking"
 STILL_END = 1.0  # seconds without movement that end a shot
 
@@ -334,4 +334,4 @@ if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if a != "--colour"]
     if len(args) != 1:
         raise SystemExit(__doc__)
-    run(args[0], use_ai="--colour" not in sys.argv)s
+    run(args[0], use_ai="--colour" not in sys.argv)

@@ -1,3 +1,4 @@
+
 """Box2D shot simulation: direct, bank, double bank, react (ball-to-ball) and curving balls.
 
 Needs:  pip install Box2D
@@ -170,7 +171,7 @@ def _run(balls, width, height):
     return {n: (b.path, b.pocket) for n, b in state.items()}, collisions
 
 
-def predict(start, direction, length_px, rect, unit_px, pockets=(), capture=0.0, start_roll=None, side=0.0):
+def predict(start, direction, length_px, rect, unit_px, pockets=(), capture=0.0, start_roll=None, side=0.0, spin=(0.0, 0.0)):
     """One ball (direct, bank, double bank). Same inputs and outputs as shot_power.predict.
 
     start_roll  roll right after the cue strike: below 0 = draw, 1 or more = follow
@@ -180,8 +181,9 @@ def predict(start, direction, length_px, rect, unit_px, pockets=(), capture=0.0,
     v0 = math.sqrt(max(0.0, length_px) / unit_px)
     if d < 1e-9 or v0 <= 0:
         return [], [], set(), None
+    v0, roll, spin_side = sp.strike(v0, sp.START_ROLL if start_roll is None else start_roll, spin)
+    side += spin_side
     vel = (direction[0] / d * v0, direction[1] / d * v0)
-    roll = sp.START_ROLL if start_roll is None else start_roll
     result, _ = _run(
         (("cue", _local(start, rect, unit_px), vel, roll, side),),
         (rect[2] - rect[0]) / unit_px, (rect[3] - rect[1]) / unit_px,

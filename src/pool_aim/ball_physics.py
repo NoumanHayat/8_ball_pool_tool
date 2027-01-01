@@ -12,6 +12,7 @@ from . import shot_power as sp
 from . import table_shape
 
 BALL_E = 0.95  # ball-to-ball bounciness
+BALL_MU = 0.0  # ball-to-ball friction: off, because the black lines in 36 screenshots show no visible throw at moderate hits
 DIAMETER = 2 * sp.BALL_RADIUS
 
 
@@ -43,6 +44,16 @@ def _collide(a, b):
     j = closing * (1 + BALL_E) / 2
     a["v"] = (a["v"][0] - j * nx, a["v"][1] - j * ny)
     b["v"] = (b["v"][0] + j * nx, b["v"][1] + j * ny)
+    if closing > 0 and BALL_MU > 0:
+        # friction at the touch point, against the sideways slip between the two surfaces
+        # (same side-spin sign as shot_power.bounce_off)
+        tx, ty = -ny, nx
+        slip = (a["v"][0] - b["v"][0]) * tx + (a["v"][1] - b["v"][1]) * ty + a["side"] + b["side"]
+        jt = math.copysign(min(BALL_MU * j, abs(slip) / 7), slip)
+        a["v"] = (a["v"][0] - jt * tx, a["v"][1] - jt * ty)
+        b["v"] = (b["v"][0] + jt * tx, b["v"][1] + jt * ty)
+        a["side"] -= 2.5 * jt
+        b["side"] -= 2.5 * jt
 
 
 def simulate(starts, cue, direction, v0, width, height, guide=None, marks=None):
