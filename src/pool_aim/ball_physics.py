@@ -14,6 +14,8 @@ from . import table_shape
 BALL_E = 0.95  # ball-to-ball bounciness
 BALL_MU = 0.0  # ball-to-ball friction: off, because the black lines in 36 screenshots show no visible throw at moderate hits
 DIAMETER = 2 * sp.BALL_RADIUS
+# forward roll the cue ball keeps after its first hit: 1.0 = all of it, 0.0 = none. Try 0.7, 0.5, 0.3
+CUE_ROLL_KEEP = 1
 
 
 def _contact_time(a, b, dt):
@@ -133,6 +135,8 @@ def simulate(starts, cue, direction, v0, width, height, guide=None, marks=None):
                 continue
             first_cue_hit = cue in pair and not any(cue in h for h in hits)
             _collide(balls[i], balls[j])
+            if first_cue_hit:
+                balls[cue]["q"] = tuple(CUE_ROLL_KEEP * u for u in balls[cue]["q"])
             hits.append(pair)
             if first_cue_hit and marks is not None:
                 marks["cue_hit"] = len(paths[cue])  # the contact point is added just below

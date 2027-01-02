@@ -108,7 +108,7 @@ SIZING = {
 DEFAULT_FLAGS = {
     "lines": False,
     "single": False,
-    "bank": False,
+    "bank": True,
     "double_bank": False,
     "three_line": False,
     "pocket_glow": False,
@@ -116,12 +116,12 @@ DEFAULT_FLAGS = {
     "hud": False,
     "ball_detect": True,
     "yolo_detect": True,
-    "react_shot": True,
+    "react_shot": False,
     "hide_circles": False,
     "power_box": False,
     "recorder": False,
-    "all_balls": False,
-    "cue_only": False,
+    "all_balls": True,
+    "cue_only": True,
 }
 FLAG_LABELS = [
     ("all_balls", "Auto prediction (A)"),
